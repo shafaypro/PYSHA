@@ -318,6 +318,50 @@ _INDEX_HTML = """<!doctype html>
     font-family: ui-sans-serif, system-ui;
   }
 
+  /* ---------- architecture modal ---------- */
+  #arch-modal { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; }
+  #arch-modal[hidden] { display: none; }
+  .arch-backdrop {
+    position: absolute; inset: 0; background: rgba(15, 17, 22, .55);
+    backdrop-filter: blur(3px);
+  }
+  .arch-panel {
+    position: relative; width: min(680px, 92vw); max-height: 88vh; overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 18px; box-shadow: var(--shadow); padding: 22px 26px 26px;
+    animation: rise .22s ease both;
+  }
+  .arch-panel header {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;
+  }
+  .arch-panel h2 { font-size: 19px; }
+  #arch-close {
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
+    width: 32px; height: 32px; border-radius: 9px; font-size: 14px;
+  }
+  #arch-close:hover { color: var(--accent); border-color: var(--accent); }
+  .flow { display: flex; flex-direction: column; align-items: stretch; gap: 2px; }
+  .flow .node {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 16px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .flow .node b { font-size: 14.5px; }
+  .flow .node span {
+    font-size: 12.5px; color: var(--muted); font-family: ui-sans-serif, system-ui;
+  }
+  .flow .node.accent { border-color: var(--accent); background: var(--accent-soft); }
+  .flow .node.accent .hint { color: var(--accent); }
+  .flow .arrow {
+    text-align: center; color: var(--muted); font-size: 11px; padding: 2px 0;
+  }
+  .tool-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 6px; }
+  .tool-cols h3 {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .12em;
+    color: var(--muted); margin-bottom: 6px; font-family: ui-sans-serif, system-ui;
+  }
+  .pill.dim { opacity: .55; }
+  @media (max-width: 520px) { .tool-cols { grid-template-columns: 1fr; } }
+
   @media (max-width: 760px) { aside { display: none; } }
 </style>
 </head>
@@ -343,11 +387,53 @@ _INDEX_HTML = """<!doctype html>
     <div id="mcp-tools"></div>
   </div>
   <div class="sidebar-footer">
+    <button class="ghost-btn" id="arch-open">🗺 Architecture</button>
     <button class="ghost-btn" id="clear">Clear chat</button>
     <button class="ghost-btn" id="speak-toggle">🔇 Speak</button>
     <button class="ghost-btn" id="theme">◐ Theme</button>
   </div>
 </aside>
+
+<div id="arch-modal" hidden>
+  <div class="arch-backdrop" id="arch-backdrop"></div>
+  <div class="arch-panel">
+    <header>
+      <h2>How __NAME__ works</h2>
+      <button id="arch-close" title="Close">✕</button>
+    </header>
+    <div class="flow">
+      <div class="node">
+        <b>Browser UI</b>
+        <span>chat · voice input · spoken replies · live activity trace — over WebSocket</span>
+      </div>
+      <div class="arrow">▼</div>
+      <div class="node">
+        <b>Assistant orchestrator</b>
+        <span>conversation memory (7-item window + SQLite) · event bus · plugin registry</span>
+      </div>
+      <div class="arrow">▼</div>
+      <div class="node accent">
+        <b id="arch-loop">Agent loop</b>
+        <span id="arch-llm">LLM: —</span>
+        <span class="hint" id="arch-hint">plans → calls tools → reads results → answers</span>
+      </div>
+      <div class="arrow">▼</div>
+      <div class="node">
+        <b>Tools</b>
+        <div class="tool-cols">
+          <div><h3>Skills</h3><div id="arch-skills"><span class="pill">—</span></div></div>
+          <div><h3>MCP servers</h3>
+            <div id="arch-mcp"><span class="pill dim">none connected</span></div></div>
+        </div>
+      </div>
+      <div class="arrow">▼</div>
+      <div class="node">
+        <b>Reply</b>
+        <span>one synthesized answer → chat bubble · optional speech (TTS)</span>
+      </div>
+    </div>
+  </div>
+</div>
 
 <main>
   <div id="log"></div>
@@ -472,6 +558,41 @@ _INDEX_HTML = """<!doctype html>
   });
   $('clear').onclick = () => { log.innerHTML = ''; };
 
+  /* ---------- architecture modal ---------- */
+  const archModal = $('arch-modal');
+  const archToggle = (show) => { archModal.hidden = !show; };
+  $('arch-open').onclick = () => archToggle(true);
+  $('arch-close').onclick = () => archToggle(false);
+  $('arch-backdrop').onclick = () => archToggle(false);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !archModal.hidden) archToggle(false);
+  });
+  function fillPills(el, names, emptyText) {
+    el.innerHTML = '';
+    if (!names.length) {
+      const p = document.createElement('span');
+      p.className = 'pill dim'; p.textContent = emptyText;
+      el.appendChild(p); return;
+    }
+    for (const n of names) {
+      const p = document.createElement('span');
+      p.className = 'pill'; p.textContent = n;
+      el.appendChild(p);
+    }
+  }
+  function renderArch(s) {
+    const llm = (s.engines && s.engines.llm) || null;
+    $('arch-loop').textContent = s.agent_mode ? 'Agent loop' : 'Classic routing';
+    $('arch-hint').textContent = s.agent_mode
+      ? 'plans → calls tools → reads results → answers (multi-step)'
+      : 'regex fast-path picks one skill; unmatched input goes to the LLM';
+    $('arch-llm').textContent = llm
+      ? 'LLM: ' + llm + (s.model ? ' · ' + s.model : '')
+      : 'no LLM configured — skill fast-path only';
+    fillPills($('arch-skills'), (s.skills || []).map(x => x.name), 'none');
+    fillPills($('arch-mcp'), (s.mcp_tools || []).map(x => x.name), 'none connected');
+  }
+
   /* ---------- spoken replies (browser speech synthesis) ---------- */
   let speakOn = localStorage.getItem('pysha-speak') === '1';
   const speakBtn = $('speak-toggle');
@@ -559,6 +680,7 @@ _INDEX_HTML = """<!doctype html>
         mbox.appendChild(p);
       });
     }
+    renderArch(s);
   }).catch(() => {});
 })();
 </script>
