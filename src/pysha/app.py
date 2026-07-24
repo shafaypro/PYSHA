@@ -17,8 +17,10 @@ Intent routing has two modes:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -41,9 +43,14 @@ logger = structlog.get_logger(__name__)
 class Assistant:
     """High-level façade that UIs (CLI, web, voice loop) talk to."""
 
+    #: consecutive agent-loop failures before falling back to classic routing
+    #: for the rest of the session (e.g. a local model without tool support).
+    AGENT_FAULT_LIMIT = 2
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.session_id = str(uuid.uuid4())
+        self._agent_faults = 0
 
         self.events = EventBus()
         self.memory = ConversationMemory(system_prompt=settings.system_prompt())
@@ -54,11 +61,13 @@ class Assistant:
         self.llm: LLMEngine | None = None
         self.skills: dict[str, Skill] = {}
         self.mcp: MCPManager | None = None
+        self._reminder_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------ lifecycle
 
     async def start(self) -> None:
         await self.store.open()
+        await self.store.ensure_session(self.session_id)
         self._load_engines()
         self._load_skills()
         # Engines start independently — a missing optional dependency disables
@@ -73,6 +82,7 @@ class Assistant:
                 logger.warning("engine.start_failed", kind=kind, name=engine.name, error=str(exc))
                 setattr(self, kind, None)
         await self._start_mcp()
+        self._reminder_task = asyncio.create_task(self._reminder_loop())
         await self.events.emit(Event("assistant.started", {"session_id": self.session_id}))
         logger.info(
             "assistant.ready",
@@ -83,6 +93,9 @@ class Assistant:
         )
 
     async def stop(self) -> None:
+        if self._reminder_task is not None:
+            self._reminder_task.cancel()
+            self._reminder_task = None
         if self.mcp is not None:
             try:
                 await self.mcp.stop()
@@ -140,6 +153,28 @@ class Assistant:
     def _load_skills(self) -> None:
         self.skills = PluginLoader.load_all("pysha.skills")
 
+    async def _reminder_loop(self) -> None:
+        """Fire ``reminder.due`` events for reminders whose time has come."""
+        while True:
+            await asyncio.sleep(5)
+            try:
+                for reminder in await self.store.due_reminders(datetime.now(UTC)):
+                    if await self.store.resolve_reminder(reminder["id"]):
+                        await self.events.emit(
+                            Event(
+                                "reminder.due",
+                                {
+                                    "id": reminder["id"],
+                                    "text": reminder["text"],
+                                    "session_id": reminder["session_id"],
+                                },
+                            )
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("reminder.loop_error", exc_info=True)
+
     async def _start_mcp(self) -> None:
         configs = parse_mcp_config(self.settings.mcp_servers)
         if not configs:
@@ -160,8 +195,11 @@ class Assistant:
         utterance = utterance.strip()
         if not utterance:
             return ""
+        first_message = len(self.memory) == 0
         self.memory.add("user", utterance)
         await self.store.save_message(self.session_id, "user", utterance)
+        if first_message:
+            await self.store.rename_session(self.session_id, utterance[:60])
         await self.events.emit(Event("user.message", {"text": utterance}))
 
         response = await self._route(utterance)
@@ -175,11 +213,32 @@ class Assistant:
         if self.tts:
             await self.tts.speak(text)
 
+    # ------------------------------------------------------------------ sessions
+
+    async def new_session(self) -> str:
+        """Start a fresh conversation; returns the new session id."""
+        self.session_id = str(uuid.uuid4())
+        self._agent_faults = 0
+        self.memory.clear()
+        await self.store.ensure_session(self.session_id)
+        await self.events.emit(Event("session.changed", {"session_id": self.session_id}))
+        return self.session_id
+
+    async def switch_session(self, session_id: str) -> None:
+        """Resume an existing conversation, reloading the context window."""
+        rows = await self.store.load_session(session_id, limit=50)
+        self.session_id = session_id
+        self._agent_faults = 0
+        self.memory.load([(r["role"], r["content"]) for r in rows])
+        await self.events.emit(Event("session.changed", {"session_id": self.session_id}))
+
     # ------------------------------------------------------------------ routing
 
     @property
     def agent_enabled(self) -> bool:
         """True when requests are handled by the LLM-driven agent loop."""
+        if self._agent_faults >= self.AGENT_FAULT_LIMIT:
+            return False
         has_tools = bool(self.skills) or bool(self.mcp and self.mcp.tools())
         return self.settings.agent_mode and has_tools and AgentRunner.supports(self.llm)
 
@@ -190,7 +249,12 @@ class Assistant:
         if skill is not None:
             try:
                 result = await skill.handle(
-                    SkillContext(utterance=utterance, memory=self.memory, store=self.store)
+                    SkillContext(
+                        utterance=utterance,
+                        memory=self.memory,
+                        store=self.store,
+                        extras={"session_id": self.session_id},
+                    )
                 )
                 if result.handled and result.response:
                     return result.response
@@ -209,10 +273,31 @@ class Assistant:
     async def _ask_llm(self, utterance: str) -> str:
         if self.llm is None:
             return "I don't have a language model configured."
+        if self.settings.agent_stream:
+            try:
+                parts: list[str] = []
+                async for chunk in self.llm.stream_chat(self.memory.to_llm_messages()):
+                    parts.append(chunk)
+                    await self.events.emit(Event("agent.delta", {"text": chunk}))
+                return "".join(parts).strip()
+            except Exception:
+                logger.warning("llm.stream_failed_falling_back", exc_info=True)
         resp = await self.llm.chat(self.memory.to_llm_messages())
         return resp.content.strip()
 
     # ------------------------------------------------------------------ agent mode
+
+    async def _agent_prompt(self) -> str:
+        """Agent system prompt, extended with any stored user-profile facts."""
+        base = self.settings.agent_system_prompt()
+        try:
+            profile = await self.store.list_facts("profile:")
+        except Exception:
+            return base
+        if not profile:
+            return base
+        lines = "; ".join(f"{k.removeprefix('profile:')}: {v}" for k, v in profile.items())
+        return f"{base}  Known user profile — {lines}."
 
     async def _run_agent(self, utterance: str) -> str:
         runner = AgentRunner(
@@ -222,10 +307,12 @@ class Assistant:
             providers=[self.mcp] if self.mcp else None,
             max_iterations=self.settings.agent_max_iterations,
             max_tokens=self.settings.agent_max_tokens,
+            tool_timeout=self.settings.tool_timeout,
+            stream=self.settings.agent_stream,
         )
         messages = self.memory.to_llm_messages(include_system=False)
         convo = [
-            LLMMessage(role="system", content=self.settings.agent_system_prompt()),
+            LLMMessage(role="system", content=await self._agent_prompt()),
             *messages,
         ]
 
@@ -234,11 +321,22 @@ class Assistant:
                 utterance=tool_utterance or utterance,
                 memory=self.memory,
                 store=self.store,
+                extras={"session_id": self.session_id},
             )
 
         try:
             result = await runner.run(convo, ctx_factory)
+        except asyncio.CancelledError:
+            raise
         except Exception:
+            self._agent_faults += 1
+            if self._agent_faults >= self.AGENT_FAULT_LIMIT:
+                logger.warning(
+                    "agent.disabled_for_session",
+                    faults=self._agent_faults,
+                    hint="LLM likely lacks working tool support; using classic routing.",
+                )
             logger.warning("agent.run_failed", exc_info=True)
             return await self._ask_llm(utterance)
+        self._agent_faults = 0
         return result.reply

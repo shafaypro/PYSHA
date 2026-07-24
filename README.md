@@ -25,13 +25,17 @@ UI, and Docker packaging.
 - **LLM-powered** — drop-in support for **Anthropic Claude** (default:
   `claude-opus-4-8`), **OpenAI GPT**, or local models via **Ollama** — all
   three with native tool/function calling.
-- **MCP support** — connect any [Model Context Protocol](https://modelcontextprotocol.io)
+- **MCP both ways** — connect any [Model Context Protocol](https://modelcontextprotocol.io)
   server (filesystem, GitHub, Slack, databases, …) and the agent uses its tools
-  alongside built-in skills. Stdio and streamable-HTTP transports.
-- **Modern web UI** — redesigned chat experience: live agent-activity trace
-  (see each tool call and result as it happens), dark/light themes, in-browser
-  voice input and spoken replies, chat history restore, typing indicators,
-  suggestion chips, and a status sidebar — zero external assets.
+  alongside built-in skills (stdio + streamable HTTP, with automatic
+  reconnection) — or run `pysha serve-mcp` to expose PYSHA's own skills to
+  Claude Desktop, IDEs, and other agents.
+- **Modern web UI** — streaming replies (token by token), multi-chat sessions
+  with history, a Stop button that cancels the running turn, live
+  agent-activity trace, dark/light themes, in-browser voice input and spoken
+  replies, reminder toasts, and a status sidebar — zero external assets.
+  Optional bearer-token auth (`PYSHA_WEB_TOKEN`) and a Prometheus `/metrics`
+  endpoint for real deployments.
 - **Modular engines** — every STT, TTS, and LLM backend is a plugin.
 - **Open core, closed extensions** — third-party engines can ship under any
   license via Python entry-points. No fork required.
@@ -39,9 +43,10 @@ UI, and Docker packaging.
   news, system control, date/time, calculator, persistent notes. Add your own
   with ~30 lines of code.
 - **Voice or text** — speak to it, type to it, or call it from HTTP / WebSocket.
-- **Persistent + short-term memory** — async SQLite long-term store plus a
-  7-item sliding context window (a nod to Miller's Law, carried over from v1),
-  and a notes skill so the agent remembers facts across sessions.
+- **Layered memory** — async SQLite long-term store, a 7-item sliding context
+  window (a nod to Miller's Law, carried over from v1) with a rolling digest
+  of older turns, searchable notes, and `profile:` facts that follow the user
+  into every future conversation.
 - **First-class observability** — structured logging (`structlog`) and an
   async event bus streaming every agent step to UIs and telemetry.
 - **Typed, tested, packaged** — Pydantic settings, `pyproject.toml`,
@@ -136,6 +141,8 @@ pysha chat          # text chat in your terminal
 pysha chat --speak  # also speaks replies aloud
 pysha listen        # voice conversation via microphone
 pysha web           # FastAPI + WebSocket UI at http://127.0.0.1:8000
+pysha serve-mcp     # expose PYSHA's skills as an MCP server (stdio)
+pysha doctor        # readiness report: config, keys, deps, DB, MCP
 pysha plugins       # show every discovered engine / skill
 ```
 
@@ -158,6 +165,9 @@ All settings are environment variables with the `PYSHA_` prefix, or in a
 | `PYSHA_AGENT_MODE` | `true` | LLM plans and calls skills as tools |
 | `PYSHA_AGENT_MAX_ITERATIONS` | `8` | Max LLM↔tool round-trips per request |
 | `PYSHA_MCP_SERVERS` | — | JSON array of MCP tool servers |
+| `PYSHA_TOOL_TIMEOUT` | `30` | Seconds before a tool call is aborted |
+| `PYSHA_AGENT_STREAM` | `true` | Stream reply tokens live |
+| `PYSHA_WEB_TOKEN` | — | Bearer token protecting the web UI/API |
 | `PYSHA_TTS_VOICE` | `en-US-AriaNeural` | Edge TTS voice |
 | `PYSHA_WOLFRAM_APP_ID` | — | Wolfram Alpha key |
 | `PYSHA_WEB_HOST` / `PYSHA_WEB_PORT` | `127.0.0.1:8000` | Web UI bind |
@@ -225,6 +235,8 @@ Built-in skills (all optional, installed with extras):
 | `system_control` | *"open calculator"* · *"close chrome"* | `skills-system` |
 | `calculator` | *"calculate sqrt(2) * 17"* · *"what is 12% of 1840"* | — |
 | `notes` | *"remember my wifi password is …"* · *"what do you remember about …"* | — |
+| `reminders` | *"remind me to stretch in 20 minutes"* · *"list my reminders"* | — |
+| `unit_convert` | *"convert 5 km to miles"* · *"convert 72 f to c"* | — |
 
 In **agent mode** the LLM chooses skills itself (and can chain several per
 request); the trigger regexes above are the classic-mode fast-path. Unmatched

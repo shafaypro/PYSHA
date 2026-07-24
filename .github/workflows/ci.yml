@@ -29,9 +29,8 @@ jobs:
       - name: Ruff
         run: ruff check src tests
 
-      - name: MyPy (core only)
+      - name: MyPy (core scope, gating)
         run: mypy src/pysha/core src/pysha/config.py src/pysha/app.py
-        continue-on-error: true
 
       - name: Pytest
         run: pytest -q

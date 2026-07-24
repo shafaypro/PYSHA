@@ -12,7 +12,7 @@ import structlog
 from pysha.core.engine import LLMMessage, LLMResponse, ToolCall
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from pysha.core.engine import ToolSpec
 
@@ -180,3 +180,46 @@ class AnthropicLLMEngine:
         ) as stream:
             async for text in stream.text_stream:
                 yield text
+
+    async def stream_chat_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[ToolSpec],
+        on_delta: Callable[[str], Awaitable[None]],
+        temperature: float = 0.7,
+        max_tokens: int = 1024,
+    ) -> LLMResponse:
+        """Like :meth:`chat_with_tools`, streaming text deltas to *on_delta*."""
+        assert self._client is not None
+        system, convo = self._split(messages)
+        async with self._client.messages.stream(
+            model=self._model,
+            system=system or "You are a helpful assistant.",
+            messages=convo,
+            max_tokens=max_tokens,
+            tools=[
+                {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+                for t in tools
+            ],
+            **self._sampling_kwargs(temperature),
+        ) as stream:
+            async for text in stream.text_stream:
+                await on_delta(text)
+            resp = await stream.get_final_message()
+        text = "".join(block.text for block in resp.content if block.type == "text")
+        calls = [
+            ToolCall(id=block.id, name=block.name, arguments=dict(block.input))
+            for block in resp.content
+            if block.type == "tool_use"
+        ]
+        return LLMResponse(
+            content=text,
+            model=self._model,
+            usage={
+                "input_tokens": resp.usage.input_tokens,
+                "output_tokens": resp.usage.output_tokens,
+            },
+            tool_calls=calls,
+            stop_reason=resp.stop_reason or "end_turn",
+        )

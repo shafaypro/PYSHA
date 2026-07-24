@@ -13,7 +13,7 @@ import structlog
 from pysha.core.engine import LLMMessage, LLMResponse, ToolCall
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from pysha.core.engine import ToolSpec
 
@@ -146,6 +146,71 @@ class OpenAILLMEngine:
             },
             tool_calls=calls,
             stop_reason=choice.finish_reason or "end_turn",
+        )
+
+    async def stream_chat_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[ToolSpec],
+        on_delta: Callable[[str], Awaitable[None]],
+        temperature: float = 0.7,
+        max_tokens: int = 1024,
+    ) -> LLMResponse:
+        """Like :meth:`chat_with_tools`, streaming text deltas to *on_delta*."""
+        assert self._client is not None
+        stream = await self._client.chat.completions.create(
+            model=self._model,
+            messages=self._to_openai(messages),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    },
+                }
+                for t in tools
+            ],
+        )
+        content_parts: list[str] = []
+        finish_reason = "end_turn"
+        # tool-call fragments accumulate by index: {index: [id, name, args-json]}
+        fragments: dict[int, list[str]] = {}
+        async for chunk in stream:
+            choice = chunk.choices[0] if chunk.choices else None
+            if choice is None:
+                continue
+            if choice.finish_reason:
+                finish_reason = choice.finish_reason
+            delta = choice.delta
+            if delta.content:
+                content_parts.append(delta.content)
+                await on_delta(delta.content)
+            for tc in delta.tool_calls or []:
+                frag = fragments.setdefault(tc.index, ["", "", ""])
+                if tc.id:
+                    frag[0] = tc.id
+                if tc.function and tc.function.name:
+                    frag[1] = tc.function.name
+                if tc.function and tc.function.arguments:
+                    frag[2] += tc.function.arguments
+        calls: list[ToolCall] = []
+        for _, (call_id, name, args_json) in sorted(fragments.items()):
+            try:
+                args = json.loads(args_json or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            calls.append(ToolCall(id=call_id or f"call_{len(calls)}", name=name, arguments=args))
+        return LLMResponse(
+            content="".join(content_parts),
+            model=self._model,
+            tool_calls=calls,
+            stop_reason=finish_reason,
         )
 
     async def stream_chat(

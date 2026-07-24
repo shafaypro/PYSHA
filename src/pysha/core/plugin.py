@@ -31,9 +31,7 @@ class PluginLoader:
     def list_plugins(group: str) -> dict[str, importlib.metadata.EntryPoint]:
         """Return a ``{name: entry_point}`` mapping for the given group."""
         eps = importlib.metadata.entry_points()
-        # Python 3.12+ returns a SelectableGroups; 3.9-3.11 returns a dict.
-        selected = eps.select(group=group) if hasattr(eps, "select") else eps.get(group, [])
-        return {ep.name: ep for ep in selected}
+        return {ep.name: ep for ep in eps.select(group=group)}
 
     @staticmethod
     def load(group: str, name: str, **kwargs: Any) -> Any:

@@ -13,6 +13,7 @@ class DateTimeSkill:
     description = "Tells the current local time, date, or day of the week."
     triggers = [
         r"\bwhat('?s| is) the time\b",
+        r"\bwhat time is it\b",
         r"\bcurrent time\b",
         r"\bwhat('?s| is) the date\b",
         r"\btoday'?s date\b",

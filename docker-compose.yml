@@ -1,7 +1,7 @@
 services:
   pysha:
     build: .
-    image: pysha:2.0
+    image: pysha:2.3
     container_name: pysha
     restart: unless-stopped
     ports:
@@ -11,9 +11,15 @@ services:
     volumes:
       - pysha-data:/root/.pysha
 
-  # Optional: local LLM runtime.  Uncomment to enable.
+  # Optional: local LLM runtime — run the whole stack offline.
+  # Uncomment this service and set in .env:
+  #   PYSHA_LLM_ENGINE=ollama
+  #   PYSHA_OLLAMA_BASE_URL=http://ollama:11434
+  #   PYSHA_OLLAMA_MODEL=llama3.1   # pull it first: docker compose exec ollama ollama pull llama3.1
   # ollama:
   #   image: ollama/ollama:latest
+  #   container_name: ollama
+  #   restart: unless-stopped
   #   ports:
   #     - "11434:11434"
   #   volumes:
