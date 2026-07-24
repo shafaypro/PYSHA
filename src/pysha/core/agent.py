@@ -15,7 +15,7 @@ classic regex routing otherwise.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
 
@@ -49,6 +49,19 @@ def skill_to_tool(skill: Skill) -> ToolSpec:
     return ToolSpec(name=skill.name, description=skill.description, input_schema=schema)
 
 
+@runtime_checkable
+class ToolProvider(Protocol):
+    """A source of extra tools beyond skills (e.g. MCP servers).
+
+    ``tools()`` lists the provider's tool specs; ``call()`` executes one and
+    returns its text output (raising on failure).
+    """
+
+    def tools(self) -> list[ToolSpec]: ...
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> str: ...
+
+
 @dataclass(slots=True)
 class AgentStep:
     """One executed tool call, kept for tracing/telemetry."""
@@ -77,12 +90,14 @@ class AgentRunner:
         skills: dict[str, Skill],
         events: EventBus,
         *,
+        providers: list[ToolProvider] | None = None,
         max_iterations: int = 8,
         max_tokens: int = 1024,
     ) -> None:
         self._llm = llm
         self._skills = skills
         self._events = events
+        self._providers = providers or []
         self._max_iterations = max_iterations
         self._max_tokens = max_tokens
 
@@ -102,6 +117,12 @@ class AgentRunner:
         skills keep access to memory and the persistent store.
         """
         tools = [skill_to_tool(s) for s in self._skills.values()]
+        provider_routes: dict[str, ToolProvider] = {}
+        for provider in self._providers:
+            for spec in provider.tools():
+                if spec.name not in self._skills and spec.name not in provider_routes:
+                    tools.append(spec)
+                    provider_routes[spec.name] = provider
         convo = list(messages)
         steps: list[AgentStep] = []
 
@@ -127,7 +148,9 @@ class AgentRunner:
                 await self._events.emit(
                     Event("agent.tool_call", {"name": call.name, "arguments": call.arguments})
                 )
-                result_text, is_error = await self._execute(call.name, call.arguments, ctx_factory)
+                result_text, is_error = await self._execute(
+                    call.name, call.arguments, ctx_factory, provider_routes
+                )
                 steps.append(
                     AgentStep(
                         tool=call.name,
@@ -171,13 +194,16 @@ class AgentRunner:
         name: str,
         arguments: dict[str, Any],
         ctx_factory: Callable[[str], SkillContext],
+        provider_routes: dict[str, ToolProvider],
     ) -> tuple[str, bool]:
         skill = self._skills.get(name)
-        if skill is None:
+        if skill is None and name not in provider_routes:
             return f"Unknown tool '{name}'.", True
         try:
-            result = await self._invoke(skill, arguments, ctx_factory)
-            return result.response or "(no output)", False
+            if skill is not None:
+                result = await self._invoke(skill, arguments, ctx_factory)
+                return result.response or "(no output)", False
+            return await provider_routes[name].call(name, arguments), False
         except Exception as exc:
             logger.warning("agent.tool_failed", tool=name, exc_info=True)
             return f"Tool '{name}' failed: {exc}", True

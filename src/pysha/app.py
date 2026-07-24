@@ -26,6 +26,7 @@ import structlog
 from pysha.core.agent import AgentRunner
 from pysha.core.engine import LLMMessage
 from pysha.core.events import Event, EventBus
+from pysha.core.mcp import MCPManager, parse_mcp_config
 from pysha.core.memory import ConversationMemory, MemoryStore
 from pysha.core.plugin import PluginLoader
 from pysha.skills.base import Skill, SkillContext
@@ -52,6 +53,7 @@ class Assistant:
         self.tts: TTSEngine | None = None
         self.llm: LLMEngine | None = None
         self.skills: dict[str, Skill] = {}
+        self.mcp: MCPManager | None = None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -70,6 +72,7 @@ class Assistant:
             except Exception as exc:
                 logger.warning("engine.start_failed", kind=kind, name=engine.name, error=str(exc))
                 setattr(self, kind, None)
+        await self._start_mcp()
         await self.events.emit(Event("assistant.started", {"session_id": self.session_id}))
         logger.info(
             "assistant.ready",
@@ -80,6 +83,12 @@ class Assistant:
         )
 
     async def stop(self) -> None:
+        if self.mcp is not None:
+            try:
+                await self.mcp.stop()
+            except Exception:
+                logger.warning("mcp.stop_failed", exc_info=True)
+            self.mcp = None
         for engine in (self.stt, self.tts, self.llm):
             if engine is not None:
                 try:
@@ -131,6 +140,19 @@ class Assistant:
     def _load_skills(self) -> None:
         self.skills = PluginLoader.load_all("pysha.skills")
 
+    async def _start_mcp(self) -> None:
+        configs = parse_mcp_config(self.settings.mcp_servers)
+        if not configs:
+            return
+        manager = MCPManager(configs)
+        try:
+            await manager.start()
+        except Exception as exc:
+            logger.warning("mcp.start_failed", error=str(exc))
+            return
+        self.mcp = manager
+        logger.info("mcp.ready", tools=[t.name for t in manager.tools()])
+
     # ------------------------------------------------------------------ public API
 
     async def handle_text(self, utterance: str) -> str:
@@ -158,11 +180,8 @@ class Assistant:
     @property
     def agent_enabled(self) -> bool:
         """True when requests are handled by the LLM-driven agent loop."""
-        return (
-            self.settings.agent_mode
-            and bool(self.skills)
-            and AgentRunner.supports(self.llm)
-        )
+        has_tools = bool(self.skills) or bool(self.mcp and self.mcp.tools())
+        return self.settings.agent_mode and has_tools and AgentRunner.supports(self.llm)
 
     async def _route(self, utterance: str) -> str:
         if self.agent_enabled:
@@ -200,6 +219,7 @@ class Assistant:
             self.llm,
             self.skills,
             self.events,
+            providers=[self.mcp] if self.mcp else None,
             max_iterations=self.settings.agent_max_iterations,
             max_tokens=self.settings.agent_max_tokens,
         )
