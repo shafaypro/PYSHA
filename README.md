@@ -75,6 +75,10 @@ UI, and Docker packaging.
 
 Everything below the protocol line is a **plugin** discovered at runtime via
 entry-point groups. The assistant itself never imports a specific engine.
+The full guide — including the request flow and the web UI's design — lives
+in [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), and the web UI ships an
+interactive version: the **Architecture** button in the sidebar opens a live
+diagram populated with your actual engines, skills, and MCP servers.
 
 ### Agent mode
 
