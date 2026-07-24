@@ -1,6 +1,6 @@
 # PYSHA v2
 
-> **A modular, AI-powered virtual assistant with pluggable engines for speech, language, and automation.**
+> **A modular, agentic AI assistant with pluggable engines for speech, language, and automation.**
 
 [![CI](https://github.com/shafaypro/pysha/actions/workflows/ci.yml/badge.svg)](https://github.com/shafaypro/pysha/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -10,25 +10,36 @@ PYSHA started in 2017 as a student project stitched together around Google STT,
 `pyttsx`, ChatterBot, and a hundred small HTML-scraping hacks.  Version 2 is a
 ground-up rewrite that keeps the original spirit — a voice-first, pluggable,
 "do-stuff-for-me" assistant — but modernises every layer: async Python 3.11+,
-LLM-powered conversation, neural TTS, Whisper STT, a typed plugin system, a
-FastAPI web UI, a Rich terminal UI, and Docker packaging.
+an **AI-agent core with native tool calling**, neural TTS, Whisper STT, a typed
+plugin system, a modern FastAPI web UI with live agent tracing, a Rich terminal
+UI, and Docker packaging.
 
 ---
 
 ## Highlights
 
-- **LLM-powered** — drop-in support for **Anthropic Claude**, **OpenAI GPT**,
-  or local models via **Ollama**.
+- **AI agent core** — the LLM sees every skill as a callable tool and plans
+  multi-step tool use before answering (*"weather in Paris and remember I like
+  it warm"* → weather tool → notes tool → one synthesized reply). Falls back
+  to classic regex routing automatically when the model lacks tool support.
+- **LLM-powered** — drop-in support for **Anthropic Claude** (default:
+  `claude-opus-4-8`), **OpenAI GPT**, or local models via **Ollama** — all
+  three with native tool/function calling.
+- **Modern web UI** — redesigned chat experience: live agent-activity trace
+  (see each tool call and result as it happens), dark/light themes, typing
+  indicators, suggestion chips, and a status sidebar — zero external assets.
 - **Modular engines** — every STT, TTS, and LLM backend is a plugin.
 - **Open core, closed extensions** — third-party engines can ship under any
   license via Python entry-points. No fork required.
 - **Skill-based commands** — weather, Wikipedia, Wolfram Alpha, web search,
-  news, system control, date/time. Add your own with ~30 lines of code.
+  news, system control, date/time, calculator, persistent notes. Add your own
+  with ~30 lines of code.
 - **Voice or text** — speak to it, type to it, or call it from HTTP / WebSocket.
 - **Persistent + short-term memory** — async SQLite long-term store plus a
-  7-item sliding context window (a nod to Miller's Law, carried over from v1).
+  7-item sliding context window (a nod to Miller's Law, carried over from v1),
+  and a notes skill so the agent remembers facts across sessions.
 - **First-class observability** — structured logging (`structlog`) and an
-  async event bus for UIs and telemetry.
+  async event bus streaming every agent step to UIs and telemetry.
 - **Typed, tested, packaged** — Pydantic settings, `pyproject.toml`,
   `pytest`/`ruff`/`mypy`, Docker, GitHub Actions.
 
@@ -40,21 +51,36 @@ FastAPI web UI, a Rich terminal UI, and Docker packaging.
 ┌────────────────┐   text / voice   ┌────────────────────────────────────┐
 │  CLI / Web UI  │ ────────────────▶│            Assistant               │
 └────────────────┘                  │  (orchestrator + EventBus + memory)│
-                                    └──────┬──────────────┬──────────────┘
-                                           │              │
+      ▲  live agent events          └──────┬──────────────┬──────────────┘
+      └────────────────────────────────────┤              │
+                                           ▼              │
+                                  ┌─────────────────┐     │
+                                  │   AgentRunner   │     │  (classic regex
+                                  │ LLM ⇄ tool loop │     │   fallback path)
+                                  └──────┬──────────┘     │
                  ┌─────────────────────────┤              ├─────────────────┐
                  ▼                         ▼              ▼                 ▼
           ┌────────────┐           ┌──────────────┐ ┌───────────┐   ┌───────────────┐
-          │ STT Engine │           │  TTS Engine  │ │ LLM Engine│   │    Skills     │
+          │ STT Engine │           │  TTS Engine  │ │ LLM Engine│   │ Skills = Tools│
           │ (protocol) │           │  (protocol)  │ │ (protocol)│   │  (protocol)   │
           └────────────┘           └──────────────┘ └───────────┘   └───────────────┘
           whisper · google           edge · pyttsx   anthropic        weather · news
-          *your-engine*              *your-engine*   openai · ollama  wikipedia · …
+          *your-engine*              *your-engine*   openai · ollama  notes · calc …
                                                      *your-engine*    *your-skill*
 ```
 
 Everything below the protocol line is a **plugin** discovered at runtime via
 entry-point groups. The assistant itself never imports a specific engine.
+
+### Agent mode
+
+When the configured LLM supports tool calling (Anthropic, OpenAI, and Ollama
+engines all do), every discovered skill is exposed to the model as a tool with
+a JSON Schema. The `AgentRunner` loops `LLM → tool_calls → skills →
+tool_results → LLM` (up to `PYSHA_AGENT_MAX_ITERATIONS`) and publishes
+`agent.tool_call` / `agent.tool_result` events that both the web UI and the
+terminal UI render live. Set `PYSHA_AGENT_MODE=false` to force the classic
+regex fast-path.
 
 ---
 
@@ -99,8 +125,11 @@ All settings are environment variables with the `PYSHA_` prefix, or in a
 | `PYSHA_TTS_ENGINE` | `edge` | TTS plugin name |
 | `PYSHA_LLM_ENGINE` | `anthropic` | LLM plugin name |
 | `PYSHA_ANTHROPIC_API_KEY` | — | Claude API key |
+| `PYSHA_ANTHROPIC_MODEL` | `claude-opus-4-8` | Claude model |
 | `PYSHA_OPENAI_API_KEY` | — | OpenAI API key |
 | `PYSHA_OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama host |
+| `PYSHA_AGENT_MODE` | `true` | LLM plans and calls skills as tools |
+| `PYSHA_AGENT_MAX_ITERATIONS` | `8` | Max LLM↔tool round-trips per request |
 | `PYSHA_TTS_VOICE` | `en-US-AriaNeural` | Edge TTS voice |
 | `PYSHA_WOLFRAM_APP_ID` | — | Wolfram Alpha key |
 | `PYSHA_WEB_HOST` / `PYSHA_WEB_PORT` | `127.0.0.1:8000` | Web UI bind |
@@ -166,8 +195,37 @@ Built-in skills (all optional, installed with extras):
 | `news` | *"what's in the news?"* · *"headlines"* | `skills-news` |
 | `wolfram` | *"compute integral of sin(x) dx"* | `skills-wolfram` |
 | `system_control` | *"open calculator"* · *"close chrome"* | `skills-system` |
+| `calculator` | *"calculate sqrt(2) * 17"* · *"what is 12% of 1840"* | — |
+| `notes` | *"remember my wifi password is …"* · *"what do you remember about …"* | — |
 
-Unmatched utterances fall through to the configured LLM.
+In **agent mode** the LLM chooses skills itself (and can chain several per
+request); the trigger regexes above are the classic-mode fast-path. Unmatched
+utterances fall through to the configured LLM either way.
+
+### Skills as tools
+
+A skill can opt into richer agent integration with two optional attributes:
+
+```python
+class MySkill:
+    name = "my_skill"
+    description = "Shown to the LLM — say when to use it."
+    triggers = [r"\bmy skill\b"]          # classic-mode fast path
+    input_schema = {                       # JSON Schema for agent mode
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+
+    async def run_tool(self, arguments, ctx):   # agent-mode entry point
+        return SkillResult(response=f"...{arguments['city']}...")
+
+    async def handle(self, ctx):                # classic-mode entry point
+        ...
+```
+
+Skills that declare neither still work in both modes — the agent wraps them
+with a default `{"query": string}` schema.
 
 ---
 
@@ -195,7 +253,7 @@ src/pysha/
 ├── __main__.py          # CLI entry
 ├── app.py               # Assistant orchestrator
 ├── config.py            # Pydantic settings
-├── core/                # Protocols, plugin loader, event bus, memory
+├── core/                # Protocols, agent runner, plugin loader, event bus, memory
 ├── engines/
 │   ├── stt/             # whisper, google, (your-engine)
 │   ├── tts/             # edge, pyttsx, (your-engine)

@@ -13,7 +13,7 @@ Example (in a proprietary package's pyproject.toml)::
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -32,11 +32,37 @@ class Transcript:
 
 
 @dataclass(frozen=True, slots=True)
-class LLMMessage:
-    """A single message in an LLM conversation."""
+class ToolSpec:
+    """A tool the LLM may call — name, description, and JSON Schema for its input."""
 
-    role: str  # "system" | "user" | "assistant"
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """A tool invocation requested by the LLM."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class LLMMessage:
+    """A single message in an LLM conversation.
+
+    ``role`` is one of ``system`` / ``user`` / ``assistant`` / ``tool``.
+    Assistant messages may carry ``tool_calls``; ``tool`` messages carry the
+    result of one call, keyed by ``tool_call_id``.
+    """
+
+    role: str  # "system" | "user" | "assistant" | "tool"
     content: str
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_call_id: str = ""
+    is_error: bool = False
 
 
 @dataclass(slots=True)
@@ -46,6 +72,8 @@ class LLMResponse:
     content: str
     model: str = ""
     usage: dict[str, int] = field(default_factory=dict)
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    stop_reason: str = "end_turn"
 
 
 # ---------------------------------------------------------------------------
@@ -123,4 +151,27 @@ class LLMEngine(Protocol):
         max_tokens: int = 1024,
     ) -> AsyncIterator[str]:
         """Yield tokens as they arrive from the model."""
+        ...
+
+
+@runtime_checkable
+class ToolCapableLLMEngine(LLMEngine, Protocol):
+    """An LLM engine that supports native tool / function calling.
+
+    Engines advertise support with ``supports_tools = True`` and implement
+    ``chat_with_tools``.  The agent runner (:mod:`pysha.core.agent`) uses this
+    to drive a multi-step reasoning loop over the assistant's skills.
+    """
+
+    supports_tools: bool
+
+    async def chat_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[ToolSpec],
+        temperature: float = 0.7,
+        max_tokens: int = 1024,
+    ) -> LLMResponse:
+        """Send a conversation with tool definitions; may return ``tool_calls``."""
         ...

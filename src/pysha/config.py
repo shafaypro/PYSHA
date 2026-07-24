@@ -34,9 +34,22 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
 
     # --- LLM models ---
-    anthropic_model: str = "claude-sonnet-4-20250514"
+    anthropic_model: str = "claude-opus-4-8"
     openai_model: str = "gpt-4o"
     ollama_model: str = "llama3.1"
+
+    # --- Agent mode ---
+    agent_mode: bool = Field(
+        default=True,
+        description="Let the LLM plan and call skills as tools (multi-step reasoning). "
+        "Falls back to regex routing when the LLM lacks tool support.",
+    )
+    agent_max_iterations: int = Field(
+        default=8, description="Maximum LLM<->tool round-trips per request."
+    )
+    agent_max_tokens: int = Field(
+        default=1024, description="Max output tokens per agent LLM call."
+    )
 
     # --- Speech ---
     stt_language: str = "en-US"
@@ -73,6 +86,17 @@ class Settings(BaseSettings):
             "Reply in natural spoken language — avoid markdown, bullet points, and code unless "
             "the user explicitly asks.  Keep answers under three sentences when possible.  "
             "If a user asks for an action you cannot perform, say so briefly."
+        )
+
+    def agent_system_prompt(self) -> str:
+        """System prompt used when the LLM drives skills as tools."""
+        return (
+            self.system_prompt()
+            + "  You have tools for real-world tasks (weather, search, notes, calculations, "
+            "system control, and more). Use a tool whenever it gives a more accurate or more "
+            "current answer than your own knowledge; you may chain several tools before "
+            "answering. Never invent tool output. After using tools, give the user one short, "
+            "natural reply that synthesizes what you found."
         )
 
 

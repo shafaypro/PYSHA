@@ -14,19 +14,35 @@ from rich.text import Text
 
 if TYPE_CHECKING:
     from pysha.app import Assistant
+    from pysha.core.events import Event
 
 
 class CLI:
     def __init__(self, assistant: Assistant) -> None:
         self.assistant = assistant
         self.console = Console()
+        self.assistant.events.on("agent.tool_call", self._on_tool_call)
+        self.assistant.events.on("agent.tool_result", self._on_tool_result)
+
+    async def _on_tool_call(self, event: Event) -> None:
+        self.console.print(
+            f"  [dim]→ using[/dim] [bold magenta]{event.data.get('name')}[/bold magenta] "
+            f"[dim]{event.data.get('arguments')}[/dim]"
+        )
+
+    async def _on_tool_result(self, event: Event) -> None:
+        mark = "[red]✕[/red]" if event.data.get("is_error") else "[green]✓[/green]"
+        preview = str(event.data.get("result", ""))[:80].replace("\n", " ")
+        self.console.print(f"  {mark} [dim]{preview}[/dim]")
 
     def _banner(self) -> Panel:
         name = self.assistant.settings.assistant_name
+        mode = "agent" if self.assistant.agent_enabled else "classic"
         subtitle = (
             f"stt: {self.assistant.stt.name if self.assistant.stt else '—'}  · "
             f"tts: {self.assistant.tts.name if self.assistant.tts else '—'}  · "
-            f"llm: {self.assistant.llm.name if self.assistant.llm else '—'}"
+            f"llm: {self.assistant.llm.name if self.assistant.llm else '—'}  · "
+            f"mode: {mode}"
         )
         return Panel.fit(
             Text(f"{name} v2.0\n", style="bold cyan") + Text(subtitle, style="dim"),
