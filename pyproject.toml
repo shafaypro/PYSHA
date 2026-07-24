@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pysha"
-version = "2.1.0"
+version = "2.2.0"
 description = "PYSHA — A modular, AI-powered virtual assistant with pluggable engines for speech, language, and automation."
 readme = "README.md"
 license = { text = "MIT" }
@@ -69,6 +69,9 @@ skills-system = ["psutil>=5.9"]
 # Web UI
 web = ["fastapi>=0.115", "uvicorn[standard]>=0.30", "websockets>=12.0"]
 
+# MCP (Model Context Protocol) tool servers
+mcp = ["mcp>=1.0"]
+
 # Development
 dev = [
     "pytest>=8.0",
@@ -83,7 +86,7 @@ dev = [
 all = [
     "pysha[stt-google,tts-edge,tts-pyttsx,llm-anthropic,llm-openai,llm-ollama]",
     "pysha[skills-web,skills-wikipedia,skills-wolfram,skills-news,skills-system]",
-    "pysha[web,dev]",
+    "pysha[web,mcp,dev]",
 ]
 
 [project.urls]

@@ -25,9 +25,13 @@ UI, and Docker packaging.
 - **LLM-powered** — drop-in support for **Anthropic Claude** (default:
   `claude-opus-4-8`), **OpenAI GPT**, or local models via **Ollama** — all
   three with native tool/function calling.
+- **MCP support** — connect any [Model Context Protocol](https://modelcontextprotocol.io)
+  server (filesystem, GitHub, Slack, databases, …) and the agent uses its tools
+  alongside built-in skills. Stdio and streamable-HTTP transports.
 - **Modern web UI** — redesigned chat experience: live agent-activity trace
-  (see each tool call and result as it happens), dark/light themes, typing
-  indicators, suggestion chips, and a status sidebar — zero external assets.
+  (see each tool call and result as it happens), dark/light themes, in-browser
+  voice input and spoken replies, chat history restore, typing indicators,
+  suggestion chips, and a status sidebar — zero external assets.
 - **Modular engines** — every STT, TTS, and LLM backend is a plugin.
 - **Open core, closed extensions** — third-party engines can ship under any
   license via Python entry-points. No fork required.
@@ -82,6 +86,25 @@ tool_results → LLM` (up to `PYSHA_AGENT_MAX_ITERATIONS`) and publishes
 terminal UI render live. Set `PYSHA_AGENT_MODE=false` to force the classic
 regex fast-path.
 
+### MCP tool servers
+
+Give the agent tools beyond its built-in skills by pointing it at MCP servers:
+
+```bash
+pip install 'pysha[mcp]'
+export PYSHA_MCP_SERVERS='[
+  {"name": "fs", "command": "npx",
+   "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]},
+  {"name": "remote", "url": "https://mcp.example.com/mcp"}
+]'
+pysha web
+```
+
+Each server's tools appear to the LLM as `<server>__<tool>` next to the
+built-in skills (and in the web UI sidebar). Entries with `command` use stdio
+transport; entries with `url` use streamable HTTP. A server that fails to
+connect is skipped with a warning — the assistant still starts.
+
 ---
 
 ## Quickstart
@@ -130,6 +153,7 @@ All settings are environment variables with the `PYSHA_` prefix, or in a
 | `PYSHA_OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama host |
 | `PYSHA_AGENT_MODE` | `true` | LLM plans and calls skills as tools |
 | `PYSHA_AGENT_MAX_ITERATIONS` | `8` | Max LLM↔tool round-trips per request |
+| `PYSHA_MCP_SERVERS` | — | JSON array of MCP tool servers |
 | `PYSHA_TTS_VOICE` | `en-US-AriaNeural` | Edge TTS voice |
 | `PYSHA_WOLFRAM_APP_ID` | — | Wolfram Alpha key |
 | `PYSHA_WEB_HOST` / `PYSHA_WEB_PORT` | `127.0.0.1:8000` | Web UI bind |

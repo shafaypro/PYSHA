@@ -51,6 +51,14 @@ class Settings(BaseSettings):
         default=1024, description="Max output tokens per agent LLM call."
     )
 
+    # --- MCP (Model Context Protocol) tool servers ---
+    mcp_servers: str = Field(
+        default="",
+        description="JSON array of MCP servers, e.g. "
+        '[{"name": "fs", "command": "npx", "args": [...]}, {"name": "r", "url": "https://..."}]. '
+        "Requires: pip install 'pysha[mcp]'.",
+    )
+
     # --- Speech ---
     stt_language: str = "en-US"
     tts_voice: str = "en-US-AriaNeural"

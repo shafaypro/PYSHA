@@ -77,6 +77,10 @@ def build_app(assistant: Assistant) -> Any:
                 {"name": s.name, "description": s.description}
                 for s in assistant.skills.values()
             ],
+            "mcp_tools": [
+                {"name": t.name, "description": t.description}
+                for t in (assistant.mcp.tools() if assistant.mcp else [])
+            ],
         }
 
     @app.get("/api/history")
@@ -295,6 +299,20 @@ _INDEX_HTML = """<!doctype html>
   }
   #send:hover { transform: translateY(-1px); }
   #send:disabled { opacity: .45; transform: none; cursor: default; }
+  .icon-btn {
+    height: 48px; width: 48px; border-radius: 12px; flex: none; font-size: 18px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--text);
+    display: grid; place-items: center; transition: all .15s;
+  }
+  .icon-btn:hover { border-color: var(--accent); }
+  .icon-btn.rec {
+    border-color: var(--err); color: var(--err);
+    animation: pulse 1.1s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--err) 40%, transparent); }
+    55% { box-shadow: 0 0 0 8px transparent; }
+  }
   #conn {
     text-align: center; font-size: 11.5px; color: var(--muted); padding-bottom: 8px;
     font-family: ui-sans-serif, system-ui;
@@ -320,8 +338,13 @@ _INDEX_HTML = """<!doctype html>
     <h2>Skills</h2>
     <div id="skills"><span class="pill">loading…</span></div>
   </div>
+  <div class="card" id="mcp-card" hidden>
+    <h2>MCP Tools</h2>
+    <div id="mcp-tools"></div>
+  </div>
   <div class="sidebar-footer">
     <button class="ghost-btn" id="clear">Clear chat</button>
+    <button class="ghost-btn" id="speak-toggle">🔇 Speak</button>
     <button class="ghost-btn" id="theme">◐ Theme</button>
   </div>
 </aside>
@@ -332,6 +355,7 @@ _INDEX_HTML = """<!doctype html>
   <form id="composer">
     <textarea id="input" rows="1" placeholder="Ask __NAME__ anything…"
       autocomplete="off"></textarea>
+    <button type="button" id="mic" class="icon-btn" title="Voice input">🎙</button>
     <button id="send" title="Send">➤</button>
   </form>
   <div id="conn">connecting…</div>
@@ -417,6 +441,7 @@ _INDEX_HTML = """<!doctype html>
       } else if (m.type === 'reply') {
         hideTyping(); trace = null;
         addMsg('assistant', m.content);
+        maybeSpeak(m.content);
         setBusy(false);
       } else if (m.type === 'error') {
         hideTyping(); trace = null;
@@ -447,6 +472,56 @@ _INDEX_HTML = """<!doctype html>
   });
   $('clear').onclick = () => { log.innerHTML = ''; };
 
+  /* ---------- spoken replies (browser speech synthesis) ---------- */
+  let speakOn = localStorage.getItem('pysha-speak') === '1';
+  const speakBtn = $('speak-toggle');
+  const renderSpeakBtn = () => { speakBtn.textContent = (speakOn ? '🔊' : '🔇') + ' Speak'; };
+  renderSpeakBtn();
+  speakBtn.onclick = () => {
+    speakOn = !speakOn;
+    localStorage.setItem('pysha-speak', speakOn ? '1' : '0');
+    if (!speakOn) speechSynthesis.cancel();
+    renderSpeakBtn();
+  };
+  function maybeSpeak(text) {
+    if (!speakOn || !('speechSynthesis' in window)) return;
+    speechSynthesis.cancel();
+    speechSynthesis.speak(new SpeechSynthesisUtterance(text.replace(/[*`_#]/g, '')));
+  }
+
+  /* ---------- voice input (browser speech recognition) ---------- */
+  const mic = $('mic');
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    mic.hidden = true;
+  } else {
+    const rec = new SR();
+    rec.lang = navigator.language || 'en-US';
+    rec.interimResults = true;
+    let listening = false;
+    rec.onresult = (e) => {
+      let text = '';
+      for (const r of e.results) text += r[0].transcript;
+      input.value = text;
+      if (e.results[e.results.length - 1].isFinal) { rec.stop(); submit(); }
+    };
+    rec.onend = () => { listening = false; mic.classList.remove('rec'); };
+    rec.onerror = () => { listening = false; mic.classList.remove('rec'); };
+    mic.onclick = () => {
+      if (listening) { rec.stop(); return; }
+      listening = true; mic.classList.add('rec');
+      try { rec.start(); } catch { listening = false; mic.classList.remove('rec'); }
+    };
+  }
+
+  /* ---------- restore chat history ---------- */
+  fetch('/api/history?limit=50').then(r => r.json()).then((rows) => {
+    if (!Array.isArray(rows) || !rows.length || log.children.length) return;
+    for (const row of rows) {
+      if (row.role === 'user' || row.role === 'assistant') addMsg(row.role, row.content);
+    }
+  }).catch(() => {});
+
   /* ---------- suggestions ---------- */
   const suggestions = [
     'Weather in Tokyo', "What's 12% of 1,840?", 'Remember that my wifi password is hunter2',
@@ -474,6 +549,16 @@ _INDEX_HTML = """<!doctype html>
       p.className = 'pill'; p.textContent = sk.name; p.title = sk.description;
       box.appendChild(p);
     });
+    const mcpTools = s.mcp_tools || [];
+    if (mcpTools.length) {
+      $('mcp-card').hidden = false;
+      const mbox = $('mcp-tools');
+      mcpTools.forEach((t) => {
+        const p = document.createElement('span');
+        p.className = 'pill'; p.textContent = t.name; p.title = t.description;
+        mbox.appendChild(p);
+      });
+    }
   }).catch(() => {});
 })();
 </script>
