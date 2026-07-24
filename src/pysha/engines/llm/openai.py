@@ -1,24 +1,28 @@
-"""OpenAI GPT engine.
+"""OpenAI GPT engine — chat, streaming, and function calling.
 
 Install with: ``pip install 'pysha[llm-openai]'``
 """
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import structlog
 
-from pysha.core.engine import LLMMessage, LLMResponse
+from pysha.core.engine import LLMMessage, LLMResponse, ToolCall
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from pysha.core.engine import ToolSpec
 
 logger = structlog.get_logger(__name__)
 
 
 class OpenAILLMEngine:
     name = "openai"
+    supports_tools = True
 
     def __init__(
         self,
@@ -45,6 +49,36 @@ class OpenAILLMEngine:
             await self._client.close()
             self._client = None
 
+    @staticmethod
+    def _to_openai(messages: list[LLMMessage]) -> list[dict]:
+        out: list[dict] = []
+        for m in messages:
+            if m.role == "assistant" and m.tool_calls:
+                out.append(
+                    {
+                        "role": "assistant",
+                        "content": m.content or None,
+                        "tool_calls": [
+                            {
+                                "id": c.id,
+                                "type": "function",
+                                "function": {
+                                    "name": c.name,
+                                    "arguments": json.dumps(c.arguments),
+                                },
+                            }
+                            for c in m.tool_calls
+                        ],
+                    }
+                )
+            elif m.role == "tool":
+                out.append(
+                    {"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content}
+                )
+            else:
+                out.append({"role": m.role, "content": m.content})
+        return out
+
     async def chat(
         self,
         messages: list[LLMMessage],
@@ -55,7 +89,7 @@ class OpenAILLMEngine:
         assert self._client is not None
         resp = await self._client.chat.completions.create(
             model=self._model,
-            messages=[{"role": m.role, "content": m.content} for m in messages],
+            messages=self._to_openai(messages),
             temperature=temperature,
             max_tokens=max_tokens,
         )
@@ -69,6 +103,51 @@ class OpenAILLMEngine:
             },
         )
 
+    async def chat_with_tools(
+        self,
+        messages: list[LLMMessage],
+        *,
+        tools: list[ToolSpec],
+        temperature: float = 0.7,
+        max_tokens: int = 1024,
+    ) -> LLMResponse:
+        assert self._client is not None
+        resp = await self._client.chat.completions.create(
+            model=self._model,
+            messages=self._to_openai(messages),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    },
+                }
+                for t in tools
+            ],
+        )
+        choice = resp.choices[0]
+        calls: list[ToolCall] = []
+        for tc in choice.message.tool_calls or []:
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args))
+        return LLMResponse(
+            content=choice.message.content or "",
+            model=self._model,
+            usage={
+                "prompt_tokens": resp.usage.prompt_tokens if resp.usage else 0,
+                "completion_tokens": resp.usage.completion_tokens if resp.usage else 0,
+            },
+            tool_calls=calls,
+            stop_reason=choice.finish_reason or "end_turn",
+        )
+
     async def stream_chat(
         self,
         messages: list[LLMMessage],
@@ -79,7 +158,7 @@ class OpenAILLMEngine:
         assert self._client is not None
         stream = await self._client.chat.completions.create(
             model=self._model,
-            messages=[{"role": m.role, "content": m.content} for m in messages],
+            messages=self._to_openai(messages),
             temperature=temperature,
             max_tokens=max_tokens,
             stream=True,

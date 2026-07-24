@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pysha"
-version = "2.0.0"
+version = "2.1.0"
 description = "PYSHA — A modular, AI-powered virtual assistant with pluggable engines for speech, language, and automation."
 readme = "README.md"
 license = { text = "MIT" }
@@ -120,6 +120,8 @@ weather = "pysha.skills.weather:WeatherSkill"
 news = "pysha.skills.news:NewsSkill"
 system_control = "pysha.skills.system_control:SystemControlSkill"
 datetime_skill = "pysha.skills.datetime_skill:DateTimeSkill"
+calculator = "pysha.skills.calculator:CalculatorSkill"
+notes = "pysha.skills.notes:NotesSkill"
 
 # --- Tool configuration ---
 [tool.hatch.build.targets.wheel]

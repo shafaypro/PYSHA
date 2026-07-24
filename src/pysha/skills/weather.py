@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import httpx
 
@@ -11,15 +12,28 @@ from pysha.skills.base import Skill, SkillContext, SkillResult
 
 class WeatherSkill:
     name = "weather"
-    description = "Reports current weather for a city using Open-Meteo."
+    description = "Reports live current weather (temperature, wind) for any city via Open-Meteo."
     triggers = [
         r"\bweather (?:in |for )?(.+)",
         r"\b(?:how'?s|what'?s) the weather (?:in |for )?(.+)?",
         r"\btemperature (?:in |for )?(.+)",
     ]
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string", "description": "City name, e.g. 'Paris' or 'Tokyo'."}
+        },
+        "required": ["city"],
+    }
+
+    async def run_tool(self, arguments: dict[str, Any], ctx: SkillContext) -> SkillResult:
+        city = str(arguments.get("city", "")).strip()
+        return await self._fetch(city)
 
     async def handle(self, ctx: SkillContext) -> SkillResult:
-        city = self._extract_city(ctx.utterance)
+        return await self._fetch(self._extract_city(ctx.utterance))
+
+    async def _fetch(self, city: str) -> SkillResult:
         if not city:
             return SkillResult(response="Which city should I check?")
         async with httpx.AsyncClient(timeout=10) as client:

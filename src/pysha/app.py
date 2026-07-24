@@ -7,8 +7,12 @@ Wires together:
 - short-term + long-term :class:`ConversationMemory`,
 - an :class:`EventBus` for observers (UI, logging, telemetry).
 
-Intent routing is pragmatic: each skill publishes regex ``triggers`` for a
-fast-path match.  If none match, the utterance goes straight to the LLM.
+Intent routing has two modes:
+
+- **Agent mode** (default, requires a tool-capable LLM): the LLM receives every
+  skill as a callable tool and plans multi-step tool use before answering.
+- **Classic mode**: each skill publishes regex ``triggers`` for a fast-path
+  match; unmatched utterances go straight to the LLM.
 """
 
 from __future__ import annotations
@@ -19,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from pysha.core.agent import AgentRunner
+from pysha.core.engine import LLMMessage
 from pysha.core.events import Event, EventBus
 from pysha.core.memory import ConversationMemory, MemoryStore
 from pysha.core.plugin import PluginLoader
@@ -53,12 +59,17 @@ class Assistant:
         await self.store.open()
         self._load_engines()
         self._load_skills()
-        if self.stt:
-            await self.stt.start()
-        if self.tts:
-            await self.tts.start()
-        if self.llm:
-            await self.llm.start()
+        # Engines start independently — a missing optional dependency disables
+        # that engine instead of taking the whole assistant down.
+        for kind in ("stt", "tts", "llm"):
+            engine = getattr(self, kind)
+            if engine is None:
+                continue
+            try:
+                await engine.start()
+            except Exception as exc:
+                logger.warning("engine.start_failed", kind=kind, name=engine.name, error=str(exc))
+                setattr(self, kind, None)
         await self.events.emit(Event("assistant.started", {"session_id": self.session_id}))
         logger.info(
             "assistant.ready",
@@ -144,7 +155,18 @@ class Assistant:
 
     # ------------------------------------------------------------------ routing
 
+    @property
+    def agent_enabled(self) -> bool:
+        """True when requests are handled by the LLM-driven agent loop."""
+        return (
+            self.settings.agent_mode
+            and bool(self.skills)
+            and AgentRunner.supports(self.llm)
+        )
+
     async def _route(self, utterance: str) -> str:
+        if self.agent_enabled:
+            return await self._run_agent(utterance)
         skill = self._match_skill(utterance)
         if skill is not None:
             try:
@@ -170,3 +192,33 @@ class Assistant:
             return "I don't have a language model configured."
         resp = await self.llm.chat(self.memory.to_llm_messages())
         return resp.content.strip()
+
+    # ------------------------------------------------------------------ agent mode
+
+    async def _run_agent(self, utterance: str) -> str:
+        runner = AgentRunner(
+            self.llm,
+            self.skills,
+            self.events,
+            max_iterations=self.settings.agent_max_iterations,
+            max_tokens=self.settings.agent_max_tokens,
+        )
+        messages = self.memory.to_llm_messages(include_system=False)
+        convo = [
+            LLMMessage(role="system", content=self.settings.agent_system_prompt()),
+            *messages,
+        ]
+
+        def ctx_factory(tool_utterance: str) -> SkillContext:
+            return SkillContext(
+                utterance=tool_utterance or utterance,
+                memory=self.memory,
+                store=self.store,
+            )
+
+        try:
+            result = await runner.run(convo, ctx_factory)
+        except Exception:
+            logger.warning("agent.run_failed", exc_info=True)
+            return await self._ask_llm(utterance)
+        return result.reply
