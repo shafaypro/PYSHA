@@ -16,8 +16,11 @@ class NotesSkill:
     name = "notes"
     description = (
         "Long-term memory: save a fact the user wants remembered, recall a "
-        "previously saved fact, or forget one. Use whenever the user says "
-        "'remember', asks what you remember, or refers to stored personal info."
+        "previously saved fact, search across everything stored, or forget one. "
+        "Use whenever the user says 'remember', asks what you remember, or refers "
+        "to stored personal info. For durable user preferences (name, units, tone, "
+        "location) save with a 'profile:' key prefix — those are loaded into every "
+        "future conversation automatically."
     )
     triggers = [
         r"\bremember (?:that )?(.+)",
@@ -29,12 +32,14 @@ class NotesSkill:
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["save", "recall", "forget"],
-                "description": "save = store a fact, recall = look one up, forget = delete it.",
+                "enum": ["save", "recall", "search", "forget"],
+                "description": "save = store a fact, recall = exact key lookup, "
+                "search = keyword search across all stored facts, forget = delete.",
             },
             "key": {
                 "type": "string",
-                "description": "Short topic key for the fact, e.g. 'birthday' or 'wifi password'.",
+                "description": "Topic key ('birthday', 'profile:name') — or the "
+                "search terms when action is 'search'.",
             },
             "value": {
                 "type": "string",
@@ -58,6 +63,12 @@ class NotesSkill:
         if action == "forget":
             await ctx.store.set_fact(key, "")
             return SkillResult(response=f"Okay, I've forgotten what I knew about {key}.")
+        if action == "search":
+            found = await ctx.store.search_facts(key)
+            if found:
+                listing = "; ".join(f"{k}: {v}" for k, v in found.items())
+                return SkillResult(response=f"Here's what I have: {listing}.")
+            return SkillResult(response=f"Nothing stored matches '{key}'.")
         stored = await ctx.store.get_fact(key)
         if stored:
             return SkillResult(response=f"You told me {key}: {stored}.")

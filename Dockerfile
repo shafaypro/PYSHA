@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 
 COPY pyproject.toml README.md /app/
 COPY src /app/src
-RUN pip install --prefix=/install ".[llm-anthropic,llm-openai,llm-ollama,tts-edge,skills-web,skills-wikipedia,skills-news,skills-system,web]"
+RUN pip install --prefix=/install ".[llm-anthropic,llm-openai,llm-ollama,tts-edge,skills-web,skills-wikipedia,skills-news,skills-system,web,mcp]"
 
 # --- runtime image ---
 FROM python:3.12-slim

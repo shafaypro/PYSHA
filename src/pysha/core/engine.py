@@ -99,7 +99,7 @@ class STTEngine(Protocol):
         """Transcribe a single audio buffer."""
         ...
 
-    async def stream(self, *, language: str = "en") -> AsyncIterator[Transcript]:
+    def stream(self, *, language: str = "en") -> AsyncIterator[Transcript]:
         """Yield live transcription results from the microphone."""
         ...
 
@@ -143,7 +143,7 @@ class LLMEngine(Protocol):
         """Send a conversation and return the assistant's reply."""
         ...
 
-    async def stream_chat(
+    def stream_chat(
         self,
         messages: list[LLMMessage],
         *,

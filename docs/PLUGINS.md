@@ -29,7 +29,7 @@ from pysha.skills.base import Skill, SkillContext, SkillResult
 
 class JokeSkill:
     name = "joke"
-    description = "Tells a (dad-grade) joke."
+    description = "Tells a (dad-grade) joke."   # shown to the LLM in agent mode
     triggers = [r"\btell me a joke\b", r"\bmake me laugh\b"]
 
     _JOKES = ["Why did the dev go broke? They lost their cache."]
@@ -45,6 +45,52 @@ _: Skill = JokeSkill()   # static protocol check at import time
 [project.entry-points."pysha.skills"]
 joke = "coolcorp_skills.joke:JokeSkill"
 ```
+
+## Agent mode: skills as LLM tools
+
+When the configured LLM supports tool calling, every skill is offered to the
+model as a tool. The example above already works there — the agent wraps it
+with a default `{"query": string}` schema and routes the model's query into
+`ctx.utterance`. Two optional attributes give you full control:
+
+```python
+class WeatherProSkill:
+    name = "weather_pro"
+    description = "Hour-by-hour forecasts. Use for any weather question."
+    triggers = [r"\bforecast\b"]          # still used in classic mode
+
+    # JSON Schema for the tool's arguments (agent mode).
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string"},
+            "hours": {"type": "integer", "description": "Forecast horizon."},
+        },
+        "required": ["city"],
+    }
+
+    # Agent-mode entry point — receives the parsed, validated arguments.
+    async def run_tool(self, arguments: dict, ctx: SkillContext) -> SkillResult:
+        return SkillResult(response=await self._forecast(arguments["city"],
+                                                         arguments.get("hours", 12)))
+
+    async def handle(self, ctx: SkillContext) -> SkillResult:  # classic mode
+        ...
+```
+
+Notes for agent-mode authors:
+
+- **Write the `description` for the model, not for humans** — say *when* the
+  tool should be used, not just what it does.
+- `ctx.extras["arguments"]` always carries the raw argument dict, and
+  `ctx.extras["session_id"]` identifies the conversation.
+- Tool calls are bounded by `PYSHA_TOOL_TIMEOUT` (default 30 s) — do your own
+  chunking for longer work.
+- Raising an exception is fine: the agent reports it to the LLM as a failed
+  tool call and the model can recover.
+
+Skills are also exposed over MCP by `pysha serve-mcp`, using the same
+`input_schema` / `run_tool` contract — one implementation serves both.
 
 ## A closed-source STT engine
 

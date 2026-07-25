@@ -3,10 +3,18 @@
 The single-page UI streams structured frames over the WebSocket:
 
 - ``{"type": "status", "state": "thinking" | "idle"}``
+- ``{"type": "delta", "text"}`` — streamed reply tokens
 - ``{"type": "tool_call", "name", "arguments"}`` — agent picked a tool
 - ``{"type": "tool_result", "name", "result", "is_error"}``
 - ``{"type": "reply", "content"}`` — final assistant answer
+- ``{"type": "cancelled"}`` — the user stopped the running turn
+- ``{"type": "reminder", "text"}`` — a scheduled reminder came due
 - ``{"type": "error", "message"}``
+
+Client → server frames: ``{"type": "chat", "text"}`` and ``{"type": "cancel"}``.
+
+Set ``PYSHA_WEB_TOKEN`` to require a bearer token (``Authorization`` header or
+``?token=`` query parameter) on every request — pages, API, and WebSocket.
 
 Install with: ``pip install 'pysha[web]'``
 Run via: ``pysha web``
@@ -14,8 +22,11 @@ Run via: ``pysha web``
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import secrets
+import time
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -25,9 +36,19 @@ if TYPE_CHECKING:
 # Imported at module level (guarded) so FastAPI can resolve endpoint
 # annotations like ``WebSocket`` under ``from __future__ import annotations``.
 try:  # pragma: no cover - exercised via build_app
-    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-    from fastapi.responses import HTMLResponse
+    from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+    from fastapi.responses import HTMLResponse, PlainTextResponse
     from pydantic import BaseModel
+
+    class ChatRequest(BaseModel):
+        message: str
+
+    class ChatResponse(BaseModel):
+        reply: str
+
+    class RenameRequest(BaseModel):
+        title: str
+
 except ImportError:  # pragma: no cover
     FastAPI = None  # type: ignore[assignment,misc]
 
@@ -37,13 +58,49 @@ def build_app(assistant: Assistant) -> Any:
     if FastAPI is None:  # pragma: no cover
         raise RuntimeError("Install the web extra: pip install 'pysha[web]'")
 
-    app = FastAPI(title=f"{assistant.settings.assistant_name} API", version="2.1.0")
+    app = FastAPI(title=f"{assistant.settings.assistant_name} API", version="2.3.0")
+    started_at = time.monotonic()
+    metrics: dict[str, int] = {
+        "requests_total": 0,
+        "tool_calls_total": 0,
+        "tool_errors_total": 0,
+        "reminders_fired_total": 0,
+        "cancelled_total": 0,
+    }
 
-    class ChatRequest(BaseModel):
-        message: str
+    # ----------------------------------------------------------------- auth
 
-    class ChatResponse(BaseModel):
-        reply: str
+    token = assistant.settings.web_token
+
+    def _token_ok(provided: str | None) -> bool:
+        return not token or (provided is not None and secrets.compare_digest(provided, token))
+
+    def _extract_token(request: Request) -> str | None:
+        header = request.headers.get("authorization", "")
+        if header.lower().startswith("bearer "):
+            return header[7:]
+        return request.query_params.get("token")
+
+    @app.middleware("http")
+    async def _auth_middleware(request: Request, call_next: Any) -> Any:
+        if request.url.path != "/healthz" and not _token_ok(_extract_token(request)):
+            return PlainTextResponse("unauthorized", status_code=401)
+        return await call_next(request)
+
+    # ----------------------------------------------------------------- metrics
+
+    async def _count(event: Event) -> None:
+        if event.name == "user.message":
+            metrics["requests_total"] += 1
+        elif event.name == "agent.tool_call":
+            metrics["tool_calls_total"] += 1
+        elif event.name == "agent.tool_result" and event.data.get("is_error"):
+            metrics["tool_errors_total"] += 1
+        elif event.name == "reminder.due":
+            metrics["reminders_fired_total"] += 1
+
+    for name in ("user.message", "agent.tool_call", "agent.tool_result", "reminder.due"):
+        assistant.events.on(name, _count)
 
     @app.on_event("startup")
     async def _startup() -> None:
@@ -60,6 +117,12 @@ def build_app(assistant: Assistant) -> Any:
     @app.get("/healthz")
     async def health() -> dict[str, Any]:
         return {"status": "ok", "session": assistant.session_id}
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    async def prometheus_metrics() -> str:
+        lines = [f"pysha_uptime_seconds {time.monotonic() - started_at:.0f}"]
+        lines += [f"pysha_{key} {value}" for key, value in metrics.items()]
+        return "\n".join(lines) + "\n"
 
     @app.get("/api/status")
     async def status() -> dict[str, Any]:
@@ -87,46 +150,106 @@ def build_app(assistant: Assistant) -> Any:
     async def history(limit: int = 50) -> list[dict]:
         return await assistant.store.load_session(assistant.session_id, limit=limit)
 
+    # ----------------------------------------------------------------- sessions
+
+    @app.get("/api/sessions")
+    async def list_sessions() -> dict[str, Any]:
+        return {
+            "active": assistant.session_id,
+            "sessions": await assistant.store.list_sessions(),
+        }
+
+    @app.post("/api/sessions")
+    async def create_session() -> dict[str, str]:
+        return {"id": await assistant.new_session()}
+
+    @app.post("/api/sessions/{session_id}/activate")
+    async def activate_session(session_id: str) -> dict[str, str]:
+        known = {s["id"] for s in await assistant.store.list_sessions()}
+        if session_id not in known:
+            raise HTTPException(status_code=404, detail="unknown session")
+        await assistant.switch_session(session_id)
+        return {"id": session_id}
+
+    @app.patch("/api/sessions/{session_id}")
+    async def rename_session(session_id: str, req: RenameRequest) -> dict[str, str]:
+        await assistant.store.rename_session(session_id, req.title)
+        return {"id": session_id, "title": req.title}
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_session(session_id: str) -> dict[str, str]:
+        await assistant.store.delete_session(session_id)
+        if session_id == assistant.session_id:
+            await assistant.new_session()
+        return {"deleted": session_id, "active": assistant.session_id}
+
     @app.post("/chat", response_model=ChatResponse)
     async def chat(req: ChatRequest) -> ChatResponse:
         return ChatResponse(reply=await assistant.handle_text(req.message))
 
     @app.websocket("/ws")
     async def ws(socket: WebSocket) -> None:
+        if not _token_ok(socket.query_params.get("token")):
+            await socket.close(code=4401)
+            return
         await socket.accept()
 
-        async def forward(event: Event) -> None:
-            frame: dict[str, Any] = {"type": event.name.removeprefix("agent.")}
-            frame.update(event.data)
+        async def send(frame: dict[str, Any]) -> None:
             with contextlib.suppress(Exception):
                 await socket.send_text(json.dumps(frame, default=str))
 
-        assistant.events.on("agent.tool_call", forward)
-        assistant.events.on("agent.tool_result", forward)
+        async def forward(event: Event) -> None:
+            frame: dict[str, Any] = {"type": event.name.removeprefix("agent.")}
+            if event.name == "reminder.due":
+                frame["type"] = "reminder"
+            frame.update(event.data)
+            await send(frame)
+
+        forwarded = ("agent.tool_call", "agent.tool_result", "agent.delta", "reminder.due")
+        for name in forwarded:
+            assistant.events.on(name, forward)
+
+        current: asyncio.Task | None = None
+
+        async def process(text: str) -> None:
+            await send({"type": "status", "state": "thinking"})
+            try:
+                reply = await assistant.handle_text(text)
+                await send({"type": "reply", "content": reply})
+            except asyncio.CancelledError:
+                metrics["cancelled_total"] += 1
+                await send({"type": "cancelled"})
+                raise
+            except Exception as exc:
+                await send({"type": "error", "message": str(exc)})
+            finally:
+                await send({"type": "status", "state": "idle"})
+
         try:
             while True:
                 raw = await socket.receive_text()
                 try:
                     payload = json.loads(raw)
-                    text = str(payload.get("text", ""))
                 except json.JSONDecodeError:
-                    text = raw
-                if not text.strip():
+                    payload = {"type": "chat", "text": raw}
+                kind = payload.get("type", "chat")
+                if kind == "cancel":
+                    if current is not None and not current.done():
+                        current.cancel()
                     continue
-                await socket.send_text(json.dumps({"type": "status", "state": "thinking"}))
-                try:
-                    reply = await assistant.handle_text(text)
-                    await socket.send_text(json.dumps({"type": "reply", "content": reply}))
-                except Exception as exc:
-                    await socket.send_text(
-                        json.dumps({"type": "error", "message": str(exc)})
-                    )
-                await socket.send_text(json.dumps({"type": "status", "state": "idle"}))
+                text = str(payload.get("text", "")).strip()
+                if not text:
+                    continue
+                if current is not None and not current.done():
+                    continue  # one turn at a time per connection
+                current = asyncio.create_task(process(text))
         except WebSocketDisconnect:
             return
         finally:
-            assistant.events.off("agent.tool_call", forward)
-            assistant.events.off("agent.tool_result", forward)
+            if current is not None and not current.done():
+                current.cancel()
+            for name in forwarded:
+                assistant.events.off(name, forward)
 
     return app
 
@@ -360,6 +483,38 @@ _INDEX_HTML = """<!doctype html>
     color: var(--muted); margin-bottom: 6px; font-family: ui-sans-serif, system-ui;
   }
   .pill.dim { opacity: .55; }
+
+  /* ---------- sessions ---------- */
+  .mini-btn {
+    float: right; border: 1px solid var(--border); background: var(--panel-2);
+    color: var(--muted); width: 22px; height: 22px; border-radius: 7px;
+    font-size: 13px; line-height: 1;
+  }
+  .mini-btn:hover { color: var(--accent); border-color: var(--accent); }
+  .session-row {
+    display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+    border-radius: 8px; cursor: pointer; font-size: 13px;
+    font-family: ui-sans-serif, system-ui;
+  }
+  .session-row:hover { background: var(--panel-2); }
+  .session-row.active { background: var(--accent-soft); color: var(--accent); }
+  .session-row .title {
+    flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .session-row .del { border: none; background: none; color: var(--muted); font-size: 12px; }
+  .session-row .del:hover { color: var(--err); }
+
+  /* ---------- toasts ---------- */
+  #toasts {
+    position: fixed; right: 18px; bottom: 18px; z-index: 60;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .toast {
+    background: var(--panel); border: 1px solid var(--accent); color: var(--text);
+    border-radius: 12px; padding: 12px 16px; box-shadow: var(--shadow);
+    max-width: 320px; font-family: ui-sans-serif, system-ui; font-size: 13.5px;
+    animation: rise .25s ease both;
+  }
   @media (max-width: 520px) { .tool-cols { grid-template-columns: 1fr; } }
 
   @media (max-width: 760px) { aside { display: none; } }
@@ -377,6 +532,10 @@ _INDEX_HTML = """<!doctype html>
     <div class="kv"><span>LLM</span><b id="llm">—</b></div>
     <div class="kv"><span>Model</span><b id="model" class="model-name">—</b></div>
     <div class="kv"><span>Voice</span><b id="tts">—</b></div>
+  </div>
+  <div class="card">
+    <h2>Chats <button id="new-chat" class="mini-btn" title="New chat">＋</button></h2>
+    <div id="session-list"><span class="pill dim">loading…</span></div>
   </div>
   <div class="card">
     <h2>Skills</h2>
@@ -446,12 +605,20 @@ _INDEX_HTML = """<!doctype html>
   </form>
   <div id="conn">connecting…</div>
 </main>
+<div id="toasts"></div>
 
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
   const log = $('log'), input = $('input'), send = $('send'), conn = $('conn');
   let ws, trace = null, typingEl = null, busy = false;
+  let streamEl = null;  // in-progress streaming reply bubble
+
+  /* ---------- auth token (PYSHA_WEB_TOKEN deployments) ---------- */
+  const TOKEN = new URLSearchParams(location.search).get('token') || '';
+  const withToken = (path) =>
+    TOKEN ? path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN) : path;
+  const api = (path, opts) => fetch(withToken(path), opts);
 
   /* ---------- theme ---------- */
   const applyTheme = (t) => document.documentElement.setAttribute('data-theme', t);
@@ -506,10 +673,34 @@ _INDEX_HTML = """<!doctype html>
     ensureTrace().appendChild(el); scroll();
   }
 
+  /* ---------- streaming reply bubble ---------- */
+  function dropStream() {
+    if (streamEl) { streamEl.remove(); streamEl = null; }
+  }
+  function appendDelta(text) {
+    if (!streamEl) {
+      hideTyping();
+      streamEl = document.createElement('div');
+      streamEl.className = 'msg assistant';
+      streamEl.innerHTML = '<div class="who">__NAME__</div><div class="bubble"></div>';
+      log.appendChild(streamEl);
+    }
+    streamEl.querySelector('.bubble').textContent += text;
+    scroll();
+  }
+
+  /* ---------- toasts ---------- */
+  function showToast(text) {
+    const t = document.createElement('div');
+    t.className = 'toast'; t.textContent = text;
+    $('toasts').appendChild(t);
+    setTimeout(() => t.remove(), 8000);
+  }
+
   /* ---------- websocket ---------- */
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    ws = new WebSocket(proto + location.host + '/ws');
+    ws = new WebSocket(withToken(proto + location.host + '/ws'));
     ws.onopen = () => { conn.textContent = 'connected'; setBusy(false); };
     ws.onclose = () => {
       conn.textContent = 'disconnected — retrying…';
@@ -517,7 +708,10 @@ _INDEX_HTML = """<!doctype html>
     };
     ws.onmessage = (e) => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.type === 'tool_call') {
+      if (m.type === 'delta') {
+        appendDelta(m.text || '');
+      } else if (m.type === 'tool_call') {
+        dropStream(); showTyping();  // streamed text so far was tool preamble
         addStep('using <span class="tool-name">' + esc(m.name) + '</span>' +
           '<span class="args">' + esc(JSON.stringify(m.arguments || {})) + '</span>');
       } else if (m.type === 'tool_result') {
@@ -525,12 +719,20 @@ _INDEX_HTML = """<!doctype html>
         const text = (m.result || '').slice(0, 160);
         addStep('<span class="' + cls + '"></span><span class="args">' + esc(text) + '</span>');
       } else if (m.type === 'reply') {
-        hideTyping(); trace = null;
+        hideTyping(); dropStream(); trace = null;
         addMsg('assistant', m.content);
         maybeSpeak(m.content);
         setBusy(false);
+        loadSessions();
+      } else if (m.type === 'cancelled') {
+        hideTyping(); dropStream(); trace = null;
+        addMsg('assistant', '⏹ Stopped.');
+        setBusy(false);
+      } else if (m.type === 'reminder') {
+        showToast('⏰ Reminder: ' + (m.text || ''));
+        maybeSpeak('Reminder: ' + (m.text || ''));
       } else if (m.type === 'error') {
-        hideTyping(); trace = null;
+        hideTyping(); dropStream(); trace = null;
         addMsg('assistant', '⚠️ ' + m.message);
         setBusy(false);
       }
@@ -539,7 +741,11 @@ _INDEX_HTML = """<!doctype html>
   connect();
 
   /* ---------- sending ---------- */
-  function setBusy(b) { busy = b; send.disabled = b; }
+  function setBusy(b) {
+    busy = b;
+    send.textContent = b ? '◼' : '➤';
+    send.title = b ? 'Stop' : 'Send';
+  }
   function submit() {
     const text = input.value.trim();
     if (!text || busy || !ws || ws.readyState !== 1) return;
@@ -548,7 +754,11 @@ _INDEX_HTML = """<!doctype html>
     setBusy(true); showTyping();
     ws.send(JSON.stringify({ type: 'chat', text }));
   }
-  $('composer').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  $('composer').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (busy) { ws && ws.readyState === 1 && ws.send(JSON.stringify({ type: 'cancel' })); }
+    else submit();
+  });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
   });
@@ -635,13 +845,52 @@ _INDEX_HTML = """<!doctype html>
     };
   }
 
-  /* ---------- restore chat history ---------- */
-  fetch('/api/history?limit=50').then(r => r.json()).then((rows) => {
-    if (!Array.isArray(rows) || !rows.length || log.children.length) return;
-    for (const row of rows) {
-      if (row.role === 'user' || row.role === 'assistant') addMsg(row.role, row.content);
-    }
-  }).catch(() => {});
+  /* ---------- chat history ---------- */
+  function loadHistory() {
+    api('/api/history?limit=50').then(r => r.json()).then((rows) => {
+      if (!Array.isArray(rows)) return;
+      log.innerHTML = ''; trace = null; typingEl = null; streamEl = null;
+      for (const row of rows) {
+        if (row.role === 'user' || row.role === 'assistant') addMsg(row.role, row.content);
+      }
+    }).catch(() => {});
+  }
+  loadHistory();
+
+  /* ---------- sessions ---------- */
+  function loadSessions() {
+    api('/api/sessions').then(r => r.json()).then((data) => {
+      const box = $('session-list'); box.innerHTML = '';
+      for (const s of data.sessions || []) {
+        const row = document.createElement('div');
+        row.className = 'session-row' + (s.id === data.active ? ' active' : '');
+        const title = document.createElement('span');
+        title.className = 'title';
+        title.textContent = s.title || 'New chat';
+        title.title = (s.message_count || 0) + ' messages';
+        const del = document.createElement('button');
+        del.className = 'del'; del.textContent = '✕'; del.title = 'Delete chat';
+        del.onclick = (e) => {
+          e.stopPropagation();
+          api('/api/sessions/' + s.id, { method: 'DELETE' })
+            .then(() => { loadSessions(); if (s.id === data.active) loadHistory(); });
+        };
+        row.appendChild(title); row.appendChild(del);
+        row.onclick = () => {
+          if (s.id === data.active || busy) return;
+          api('/api/sessions/' + s.id + '/activate', { method: 'POST' })
+            .then(() => { loadHistory(); loadSessions(); });
+        };
+        box.appendChild(row);
+      }
+    }).catch(() => {});
+  }
+  loadSessions();
+  $('new-chat').onclick = () => {
+    if (busy) return;
+    api('/api/sessions', { method: 'POST' })
+      .then(() => { loadHistory(); loadSessions(); });
+  };
 
   /* ---------- suggestions ---------- */
   const suggestions = [
@@ -657,7 +906,7 @@ _INDEX_HTML = """<!doctype html>
   }
 
   /* ---------- status sidebar ---------- */
-  fetch('/api/status').then(r => r.json()).then((s) => {
+  api('/api/status').then(r => r.json()).then((s) => {
     $('llm').textContent = (s.engines && s.engines.llm) || '—';
     $('model').textContent = s.model || '—';
     $('tts').textContent = (s.engines && s.engines.tts) || '—';

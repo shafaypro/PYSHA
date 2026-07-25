@@ -14,8 +14,9 @@ classic regex routing otherwise.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import structlog
 
@@ -93,6 +94,8 @@ class AgentRunner:
         providers: list[ToolProvider] | None = None,
         max_iterations: int = 8,
         max_tokens: int = 1024,
+        tool_timeout: float = 30.0,
+        stream: bool = True,
     ) -> None:
         self._llm = llm
         self._skills = skills
@@ -100,6 +103,8 @@ class AgentRunner:
         self._providers = providers or []
         self._max_iterations = max_iterations
         self._max_tokens = max_tokens
+        self._tool_timeout = tool_timeout
+        self._stream = stream
 
     @staticmethod
     def supports(llm: Any) -> bool:
@@ -128,9 +133,7 @@ class AgentRunner:
 
         for iteration in range(1, self._max_iterations + 1):
             await self._events.emit(Event("agent.step", {"iteration": iteration}))
-            response = await self._llm.chat_with_tools(
-                convo, tools=tools, max_tokens=self._max_tokens
-            )
+            response = await self._chat(convo, tools)
 
             if not response.tool_calls:
                 reply = response.content.strip()
@@ -148,9 +151,14 @@ class AgentRunner:
                 await self._events.emit(
                     Event("agent.tool_call", {"name": call.name, "arguments": call.arguments})
                 )
-                result_text, is_error = await self._execute(
-                    call.name, call.arguments, ctx_factory, provider_routes
+            # Independent calls within one turn execute concurrently.
+            results = await asyncio.gather(
+                *(
+                    self._execute(call.name, call.arguments, ctx_factory, provider_routes)
+                    for call in response.tool_calls
                 )
+            )
+            for call, (result_text, is_error) in zip(response.tool_calls, results, strict=True):
                 steps.append(
                     AgentStep(
                         tool=call.name,
@@ -187,6 +195,20 @@ class AgentRunner:
                 break
         return AgentResult(reply=reply, steps=steps, iterations=self._max_iterations)
 
+    # ------------------------------------------------------------------ LLM
+
+    async def _chat(self, convo: list[LLMMessage], tools: list[ToolSpec]) -> Any:
+        """One LLM turn — streamed (emitting ``agent.delta`` events) when supported."""
+        stream_fn = getattr(self._llm, "stream_chat_with_tools", None)
+        if self._stream and stream_fn is not None:
+
+            async def on_delta(text: str) -> None:
+                await self._events.emit(Event("agent.delta", {"text": text}))
+
+            return await stream_fn(convo, tools=tools, on_delta=on_delta,
+                                   max_tokens=self._max_tokens)
+        return await self._llm.chat_with_tools(convo, tools=tools, max_tokens=self._max_tokens)
+
     # ------------------------------------------------------------------ tools
 
     async def _execute(
@@ -200,10 +222,14 @@ class AgentRunner:
         if skill is None and name not in provider_routes:
             return f"Unknown tool '{name}'.", True
         try:
-            if skill is not None:
-                result = await self._invoke(skill, arguments, ctx_factory)
-                return result.response or "(no output)", False
-            return await provider_routes[name].call(name, arguments), False
+            async with asyncio.timeout(self._tool_timeout):
+                if skill is not None:
+                    result = await self._invoke(skill, arguments, ctx_factory)
+                    return result.response or "(no output)", False
+                return await provider_routes[name].call(name, arguments), False
+        except TimeoutError:
+            logger.warning("agent.tool_timeout", tool=name, timeout=self._tool_timeout)
+            return f"Tool '{name}' timed out after {self._tool_timeout:g}s.", True
         except Exception as exc:
             logger.warning("agent.tool_failed", tool=name, exc_info=True)
             return f"Tool '{name}' failed: {exc}", True
@@ -219,5 +245,5 @@ class AgentRunner:
         ctx.extras["arguments"] = arguments
         run_tool = getattr(skill, "run_tool", None)
         if run_tool is not None:
-            return await run_tool(arguments, ctx)
+            return cast("SkillResult", await run_tool(arguments, ctx))
         return await skill.handle(ctx)

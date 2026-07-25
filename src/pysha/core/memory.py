@@ -10,7 +10,7 @@ import json
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 import structlog
@@ -32,14 +32,26 @@ class MemoryEntry:
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+#: Cap on the rolling digest of evicted turns (characters).
+DIGEST_MAX_CHARS = 2000
+
+
 class ConversationMemory:
-    """Short-term sliding window + full conversation history for LLM context."""
+    """Short-term sliding window + full conversation history for LLM context.
+
+    Turns evicted from the sliding window aren't lost outright: a rolling
+    digest keeps a compressed trace of them (newest last, capped at
+    :data:`DIGEST_MAX_CHARS`) that is injected into the LLM context, so the
+    model retains awareness of the earlier conversation.
+    """
 
     def __init__(self, system_prompt: str = "", capacity: int = SHORT_TERM_CAPACITY) -> None:
         self._system_prompt = system_prompt
         self._capacity = capacity
         self._short_term: deque[MemoryEntry] = deque(maxlen=capacity)
         self._history: list[MemoryEntry] = []
+        self._digest: deque[str] = deque()
+        self._digest_chars = 0
 
     @property
     def system_prompt(self) -> str:
@@ -49,10 +61,24 @@ class ConversationMemory:
     def system_prompt(self, value: str) -> None:
         self._system_prompt = value
 
+    @property
+    def digest(self) -> str:
+        """Compressed trace of turns that have left the short-term window."""
+        return "\n".join(self._digest)
+
     def add(self, role: str, content: str) -> None:
         entry = MemoryEntry(role=role, content=content)
+        if len(self._short_term) == self._capacity:
+            self._absorb_into_digest(self._short_term[0])
         self._short_term.append(entry)
         self._history.append(entry)
+
+    def _absorb_into_digest(self, evicted: MemoryEntry) -> None:
+        line = f"{evicted.role}: {evicted.content[:160]}"
+        self._digest.append(line)
+        self._digest_chars += len(line)
+        while self._digest_chars > DIGEST_MAX_CHARS and self._digest:
+            self._digest_chars -= len(self._digest.popleft())
 
     def recent(self) -> list[MemoryEntry]:
         """Return the short-term window (last *capacity* exchanges)."""
@@ -63,13 +89,28 @@ class ConversationMemory:
         messages: list[LLMMessage] = []
         if include_system and self._system_prompt:
             messages.append(LLMMessage(role="system", content=self._system_prompt))
+        if self._digest:
+            messages.append(
+                LLMMessage(
+                    role="system",
+                    content="Earlier in this conversation (condensed):\n" + self.digest,
+                )
+            )
         for entry in self._short_term:
             messages.append(LLMMessage(role=entry.role, content=entry.content))
         return messages
 
+    def load(self, entries: list[tuple[str, str]]) -> None:
+        """Replace state from persisted ``(role, content)`` rows (oldest first)."""
+        self.clear()
+        for role, content in entries:
+            self.add(role, content)
+
     def clear(self) -> None:
         self._short_term.clear()
         self._history.clear()
+        self._digest.clear()
+        self._digest_chars = 0
 
     def __len__(self) -> int:
         return len(self._history)
@@ -103,6 +144,23 @@ class MemoryStore:
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         """)
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT 'New chat',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS reminders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                due_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
         await self._db.commit()
         logger.info("memory_store.opened", path=str(self._db_path))
 
@@ -112,7 +170,7 @@ class MemoryStore:
             self._db = None
 
     async def save_message(
-        self, session_id: str, role: str, content: str, metadata: dict | None = None
+        self, session_id: str, role: str, content: str, metadata: dict[str, Any] | None = None
     ) -> None:
         assert self._db is not None
         await self._db.execute(
@@ -121,7 +179,7 @@ class MemoryStore:
         )
         await self._db.commit()
 
-    async def load_session(self, session_id: str, limit: int = 50) -> list[dict]:
+    async def load_session(self, session_id: str, limit: int = 50) -> list[dict[str, Any]]:
         assert self._db is not None
         cursor = await self._db.execute(
             "SELECT role, content, metadata, created_at FROM conversations "
@@ -131,7 +189,7 @@ class MemoryStore:
         rows = await cursor.fetchall()
         return [
             {"role": r[0], "content": r[1], "metadata": json.loads(r[2]), "created_at": r[3]}
-            for r in reversed(rows)
+            for r in reversed(list(rows))
         ]
 
     async def set_fact(self, key: str, value: str) -> None:
@@ -149,3 +207,130 @@ class MemoryStore:
         cursor = await self._db.execute("SELECT value FROM facts WHERE key = ?", (key,))
         row = await cursor.fetchone()
         return row[0] if row else None
+
+    async def list_facts(self, prefix: str = "") -> dict[str, str]:
+        """Return non-empty facts, optionally restricted to keys with *prefix*."""
+        assert self._db is not None
+        cursor = await self._db.execute(
+            "SELECT key, value FROM facts WHERE key LIKE ? AND value != '' ORDER BY key",
+            (f"{prefix}%",),
+        )
+        return {row[0]: row[1] for row in await cursor.fetchall()}
+
+    async def search_facts(self, query: str, limit: int = 5) -> dict[str, str]:
+        """Keyword search across fact keys and values."""
+        assert self._db is not None
+        like = f"%{query}%"
+        cursor = await self._db.execute(
+            "SELECT key, value FROM facts "
+            "WHERE (key LIKE ? OR value LIKE ?) AND value != '' "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (like, like, limit),
+        )
+        return {row[0]: row[1] for row in await cursor.fetchall()}
+
+    async def search_messages(
+        self, query: str, limit: int = 5, session_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Keyword search across stored conversation messages (newest first)."""
+        assert self._db is not None
+        like = f"%{query}%"
+        sql = (
+            "SELECT session_id, role, content, created_at FROM conversations "
+            "WHERE content LIKE ?"
+        )
+        params: list[Any] = [like]
+        if session_id:
+            sql += " AND session_id = ?"
+            params.append(session_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        cursor = await self._db.execute(sql, params)
+        return [
+            {"session_id": r[0], "role": r[1], "content": r[2], "created_at": r[3]}
+            for r in await cursor.fetchall()
+        ]
+
+    # ------------------------------------------------------------------ sessions
+
+    async def ensure_session(self, session_id: str, title: str = "New chat") -> None:
+        assert self._db is not None
+        await self._db.execute(
+            "INSERT OR IGNORE INTO sessions (id, title) VALUES (?, ?)", (session_id, title)
+        )
+        await self._db.commit()
+
+    async def list_sessions(self) -> list[dict[str, Any]]:
+        """Sessions with message counts, most recently active first."""
+        assert self._db is not None
+        cursor = await self._db.execute(
+            "SELECT s.id, s.title, s.created_at, COUNT(c.id), MAX(c.created_at) "
+            "FROM sessions s LEFT JOIN conversations c ON c.session_id = s.id "
+            "GROUP BY s.id ORDER BY COALESCE(MAX(c.id), 0) DESC"
+        )
+        return [
+            {
+                "id": r[0],
+                "title": r[1],
+                "created_at": r[2],
+                "message_count": r[3],
+                "last_at": r[4],
+            }
+            for r in await cursor.fetchall()
+        ]
+
+    async def rename_session(self, session_id: str, title: str) -> None:
+        assert self._db is not None
+        await self._db.execute(
+            "UPDATE sessions SET title = ? WHERE id = ?", (title[:80], session_id)
+        )
+        await self._db.commit()
+
+    async def delete_session(self, session_id: str) -> None:
+        assert self._db is not None
+        await self._db.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
+        await self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        await self._db.commit()
+
+    # ------------------------------------------------------------------ reminders
+
+    async def add_reminder(self, session_id: str, text: str, due_at: datetime) -> int:
+        assert self._db is not None
+        cursor = await self._db.execute(
+            "INSERT INTO reminders (session_id, text, due_at) VALUES (?, ?, ?)",
+            (session_id, text, due_at.astimezone(UTC).isoformat()),
+        )
+        await self._db.commit()
+        return cursor.lastrowid or 0
+
+    async def pending_reminders(self) -> list[dict[str, Any]]:
+        assert self._db is not None
+        cursor = await self._db.execute(
+            "SELECT id, session_id, text, due_at FROM reminders "
+            "WHERE status = 'pending' ORDER BY due_at"
+        )
+        return [
+            {"id": r[0], "session_id": r[1], "text": r[2], "due_at": r[3]}
+            for r in await cursor.fetchall()
+        ]
+
+    async def due_reminders(self, now: datetime) -> list[dict[str, Any]]:
+        assert self._db is not None
+        cursor = await self._db.execute(
+            "SELECT id, session_id, text, due_at FROM reminders "
+            "WHERE status = 'pending' AND due_at <= ? ORDER BY due_at",
+            (now.astimezone(UTC).isoformat(),),
+        )
+        return [
+            {"id": r[0], "session_id": r[1], "text": r[2], "due_at": r[3]}
+            for r in await cursor.fetchall()
+        ]
+
+    async def resolve_reminder(self, reminder_id: int, status: str = "done") -> bool:
+        assert self._db is not None
+        cursor = await self._db.execute(
+            "UPDATE reminders SET status = ? WHERE id = ? AND status = 'pending'",
+            (status, reminder_id),
+        )
+        await self._db.commit()
+        return cursor.rowcount > 0

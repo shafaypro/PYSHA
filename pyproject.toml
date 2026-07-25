@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pysha"
-version = "2.2.0"
+version = "2.3.0"
 description = "PYSHA — A modular, AI-powered virtual assistant with pluggable engines for speech, language, and automation."
 readme = "README.md"
 license = { text = "MIT" }
@@ -125,6 +125,8 @@ system_control = "pysha.skills.system_control:SystemControlSkill"
 datetime_skill = "pysha.skills.datetime_skill:DateTimeSkill"
 calculator = "pysha.skills.calculator:CalculatorSkill"
 notes = "pysha.skills.notes:NotesSkill"
+reminders = "pysha.skills.reminders:RemindersSkill"
+unit_convert = "pysha.skills.unit_convert:UnitConvertSkill"
 
 # --- Tool configuration ---
 [tool.hatch.build.targets.wheel]
@@ -153,3 +155,7 @@ warn_unused_configs = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+
+[[tool.mypy.overrides]]
+module = ["mcp.*"]
+ignore_missing_imports = true

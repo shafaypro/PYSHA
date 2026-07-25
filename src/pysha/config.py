@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     agent_max_tokens: int = Field(
         default=1024, description="Max output tokens per agent LLM call."
     )
+    agent_stream: bool = Field(
+        default=True, description="Stream reply tokens live (agent.delta events) when supported."
+    )
+    tool_timeout: float = Field(
+        default=30.0, description="Seconds before a single tool/skill call is aborted."
+    )
 
     # --- MCP (Model Context Protocol) tool servers ---
     mcp_servers: str = Field(
@@ -71,6 +77,11 @@ class Settings(BaseSettings):
     # --- Web UI ---
     web_host: str = "127.0.0.1"
     web_port: int = 8000
+    web_token: str | None = Field(
+        default=None,
+        description="Optional bearer token. When set, every web request "
+        "(pages, API, WebSocket) must carry it — use for non-localhost deployments.",
+    )
 
     # --- General ---
     log_level: str = "INFO"

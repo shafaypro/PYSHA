@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import click
 
@@ -47,6 +48,129 @@ def web_cmd(host: str | None, port: int | None) -> None:
     assistant = Assistant(settings)
     app = build_app(assistant)
     uvicorn.run(app, host=host or settings.web_host, port=port or settings.web_port)
+
+
+@cli.command("serve-mcp")
+def serve_mcp_cmd() -> None:
+    """Expose PYSHA's skills as an MCP server over stdio."""
+    settings = load_settings()
+    configure_logging(settings.log_level)
+    from pysha.mcp_server import serve_stdio
+
+    asyncio.run(serve_stdio(settings))
+
+
+@cli.command("doctor")
+def doctor_cmd() -> None:
+    """Check configuration, dependencies, and connectivity; print a readiness report."""
+    asyncio.run(_run_doctor())
+
+
+async def _run_doctor() -> None:
+    import importlib.util
+
+    from rich.console import Console
+    from rich.table import Table
+
+    from pysha.core.mcp import MCPManager, parse_mcp_config
+    from pysha.core.memory import MemoryStore
+    from pysha.core.plugin import PluginLoader
+
+    console = Console()
+    table = Table(title="pysha doctor", header_style="bold cyan")
+    table.add_column("check")
+    table.add_column("status")
+    table.add_column("detail")
+    problems = 0
+
+    def row(check: str, ok: bool | None, detail: str = "") -> None:
+        nonlocal problems
+        marks = {True: "[green]✓[/green]", None: "[yellow]—[/yellow]", False: "[red]✗[/red]"}
+        mark = marks[ok]
+        if ok is False:
+            problems += 1
+        table.add_row(check, mark, detail)
+
+    try:
+        settings = load_settings()
+        row("settings", True, f"llm={settings.llm_engine} stt={settings.stt_engine} "
+            f"tts={settings.tts_engine} agent_mode={settings.agent_mode}")
+    except Exception as exc:
+        row("settings", False, str(exc))
+        console.print(table)
+        raise SystemExit(1) from exc
+
+    # engine plugins resolvable
+    for kind, name in (
+        ("stt", settings.stt_engine),
+        ("tts", settings.tts_engine),
+        ("llm", settings.llm_engine),
+    ):
+        available = PluginLoader.list_plugins(f"pysha.engines.{kind}")
+        row(f"{kind} engine '{name}'", name in available,
+            "registered" if name in available else f"available: {', '.join(sorted(available))}")
+
+    # API keys for the selected LLM
+    if settings.llm_engine == "anthropic":
+        row("anthropic api key", bool(settings.anthropic_api_key),
+            "set" if settings.anthropic_api_key else "PYSHA_ANTHROPIC_API_KEY missing")
+    elif settings.llm_engine == "openai":
+        row("openai api key", bool(settings.openai_api_key),
+            "set" if settings.openai_api_key else "PYSHA_OPENAI_API_KEY missing")
+
+    # optional dependencies
+    for label, module, extra in (
+        ("anthropic sdk", "anthropic", "llm-anthropic"),
+        ("openai sdk", "openai", "llm-openai"),
+        ("ollama sdk", "ollama", "llm-ollama"),
+        ("web (fastapi)", "fastapi", "web"),
+        ("mcp", "mcp", "mcp"),
+    ):
+        installed = importlib.util.find_spec(module) is not None
+        row(label, True if installed else None,
+            "installed" if installed else f"pip install 'pysha\\[{extra}]'")
+
+    # data dir + database
+    try:
+        store = MemoryStore(settings.db_path)
+        await store.open()
+        await store.close()
+        row("database", True, str(settings.db_path))
+    except Exception as exc:
+        row("database", False, str(exc))
+
+    # skills
+    skills = PluginLoader.load_all("pysha.skills")
+    row("skills", bool(skills), ", ".join(sorted(skills)) or "none discovered")
+
+    # MCP servers
+    configs = parse_mcp_config(settings.mcp_servers)
+    if not settings.mcp_servers.strip():
+        row("mcp servers", None, "not configured")
+    elif not configs:
+        row("mcp servers", False, "PYSHA_MCP_SERVERS set but invalid JSON")
+    elif importlib.util.find_spec("mcp") is None:
+        row("mcp servers", False, "configured but mcp package missing")
+    else:
+        manager = MCPManager(configs)
+        try:
+            async with asyncio.timeout(15):
+                await manager.start()
+            tools = manager.tools()
+            row("mcp servers", bool(tools),
+                f"{len(tools)} tool(s) from {len(configs)} server(s)"
+                if tools else "no tools discovered — check server configs")
+        except Exception as exc:
+            row("mcp servers", False, str(exc))
+        finally:
+            with contextlib.suppress(Exception):
+                await manager.stop()
+
+    console.print(table)
+    if problems:
+        console.print(f"[red]{problems} problem(s) found.[/red]")
+        raise SystemExit(1)
+    console.print("[green]All good — pysha is ready.[/green]")
 
 
 @cli.command("plugins")
