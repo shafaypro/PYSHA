@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pysha"
-version = "2.4.0"
+version = "2.5.0"
 description = "PYSHA — A modular, AI-powered virtual assistant with pluggable engines for speech, language, and automation."
 readme = "README.md"
 license = { text = "MIT" }
@@ -109,6 +109,10 @@ whisper = "pysha.engines.stt.whisper:WhisperSTTEngine"
 [project.entry-points."pysha.engines.tts"]
 edge = "pysha.engines.tts.edge:EdgeTTSEngine"
 pyttsx = "pysha.engines.tts.pyttsx:PyttsxTTSEngine"
+
+[project.entry-points."pysha.engines.embedding"]
+openai = "pysha.engines.embed.openai:OpenAIEmbeddingEngine"
+ollama = "pysha.engines.embed.ollama:OllamaEmbeddingEngine"
 
 [project.entry-points."pysha.engines.llm"]
 anthropic = "pysha.engines.llm.anthropic:AnthropicLLMEngine"

@@ -3,6 +3,20 @@
 All notable changes to PYSHA are documented here. Versioning follows
 [semver](https://semver.org); dates are UTC.
 
+## 2.5.0 — 2026-07-26
+
+### Added
+- **Semantic memory** — pluggable embedding engines (new `pysha.engines.embedding`
+  entry-point group with OpenAI and Ollama backends; `PYSHA_EMBEDDING_ENGINE`).
+  Facts are embedded on write; search becomes hybrid — BM25 and cosine
+  similarity merged with reciprocal-rank fusion — so "automobile" finds the
+  fact about your car. Lexical-only search remains the default.
+- **`pysha ask`** — one-shot question from the shell (`--json` for scripting).
+- **Session export** — `GET /api/sessions/{id}/export` as Markdown (download)
+  or JSON, plus a ⬇ button in the web UI's Chats card.
+- **Skill template** — `examples/skill-template/`: a complete, installable
+  third-party skill package to copy and rename.
+
 ## 2.4.0 — 2026-07-26
 
 ### Added

@@ -38,6 +38,15 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o"
     ollama_model: str = "llama3.1"
 
+    # --- Semantic memory (embeddings) ---
+    embedding_engine: str = Field(
+        default="",
+        description="Embedding plugin for semantic memory: openai | ollama | <custom>. "
+        "Empty (default) = lexical BM25 search only.",
+    )
+    openai_embedding_model: str = "text-embedding-3-small"
+    ollama_embedding_model: str = "nomic-embed-text"
+
     # --- Agent mode ---
     agent_mode: bool = Field(
         default=True,

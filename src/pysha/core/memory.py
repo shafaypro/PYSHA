@@ -16,7 +16,7 @@ import aiosqlite
 import structlog
 
 from pysha.core.engine import LLMMessage
-from pysha.core.search import rank
+from pysha.core.search import cosine, rank, rrf_merge
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -118,11 +118,21 @@ class ConversationMemory:
 
 
 class MemoryStore:
-    """Async SQLite-backed persistent memory for conversations, queries, and facts."""
+    """Async SQLite-backed persistent memory for conversations, queries, and facts.
+
+    When an embedding engine is attached (see :meth:`attach_embedder`), facts
+    are embedded on write and fact search becomes hybrid: BM25 (lexical) and
+    cosine similarity (semantic) rankings merged with reciprocal-rank fusion.
+    """
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._db: aiosqlite.Connection | None = None
+        self._embedder: Any | None = None
+
+    def attach_embedder(self, embedder: Any | None) -> None:
+        """Enable (or disable, with ``None``) semantic embedding of facts."""
+        self._embedder = embedder
 
     async def open(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -150,6 +160,13 @@ class MemoryStore:
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL DEFAULT 'New chat',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        await self._db.execute("""
+            CREATE TABLE IF NOT EXISTS fact_embeddings (
+                key TEXT PRIMARY KEY,
+                vector TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
         """)
         await self._db.execute("""
@@ -202,6 +219,52 @@ class MemoryStore:
             (key, value),
         )
         await self._db.commit()
+        await self._update_embedding(key, value)
+
+    async def _update_embedding(self, key: str, value: str) -> None:
+        assert self._db is not None
+        if not value:
+            await self._db.execute("DELETE FROM fact_embeddings WHERE key = ?", (key,))
+            await self._db.commit()
+            return
+        if self._embedder is None:
+            return
+        try:
+            [vector] = await self._embedder.embed([f"{key}: {value}"])
+        except Exception:
+            logger.warning("embedding.failed", key=key, exc_info=True)
+            return
+        await self._db.execute(
+            "INSERT INTO fact_embeddings (key, vector, updated_at) "
+            "VALUES (?, ?, datetime('now')) "
+            "ON CONFLICT(key) DO UPDATE SET vector = excluded.vector, "
+            "updated_at = excluded.updated_at",
+            (key, json.dumps(vector)),
+        )
+        await self._db.commit()
+
+    async def _semantic_fact_ranking(self, query: str, limit: int) -> list[str]:
+        """Fact keys ranked by cosine similarity to *query* (empty when off)."""
+        assert self._db is not None
+        if self._embedder is None:
+            return []
+        cursor = await self._db.execute(
+            "SELECT e.key, e.vector FROM fact_embeddings e "
+            "JOIN facts f ON f.key = e.key WHERE f.value != ''"
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return []
+        try:
+            [query_vector] = await self._embedder.embed([query])
+        except Exception:
+            logger.warning("embedding.query_failed", exc_info=True)
+            return []
+        scored = [
+            (cosine(query_vector, json.loads(vector)), key) for key, vector in rows
+        ]
+        scored.sort(key=lambda pair: -pair[0])
+        return [key for score, key in scored[:limit] if score > 0.1]
 
     async def get_fact(self, key: str) -> str | None:
         assert self._db is not None
@@ -219,16 +282,19 @@ class MemoryStore:
         return {row[0]: row[1] for row in await cursor.fetchall()}
 
     async def search_facts(self, query: str, limit: int = 5) -> dict[str, str]:
-        """Relevance-ranked (BM25) search across fact keys and values."""
+        """Hybrid fact search: BM25 always; + semantic cosine ranking when an
+        embedder is attached, merged with reciprocal-rank fusion."""
         assert self._db is not None
         cursor = await self._db.execute(
             "SELECT key, value FROM facts WHERE value != '' ORDER BY updated_at DESC LIMIT 1000"
         )
         rows = await cursor.fetchall()
-        docs: list[tuple[tuple[str, str], str]] = [
-            ((r[0], r[1]), f"{r[0]} {r[1]}") for r in rows
-        ]
-        return dict(rank(query, docs, limit=limit))
+        values = {r[0]: r[1] for r in rows}
+        docs: list[tuple[str, str]] = [(r[0], f"{r[0]} {r[1]}") for r in rows]
+        lexical = rank(query, docs, limit=limit)
+        semantic = await self._semantic_fact_ranking(query, limit)
+        merged = rrf_merge([lexical, semantic], limit=limit) if semantic else lexical
+        return {key: values[key] for key in merged if key in values}
 
     async def search_messages(
         self, query: str, limit: int = 5, session_id: str | None = None

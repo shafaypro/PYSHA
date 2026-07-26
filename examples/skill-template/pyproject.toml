@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pysha-skill-template"
+version = "0.1.0"
+description = "Template for a third-party PYSHA skill — copy, rename, publish."
+requires-python = ">=3.11"
+dependencies = ["pysha>=2.5"]
+
+# This is the only wiring PYSHA needs: an entry point in the pysha.skills
+# group. Rename 'dice' and the module path to match your skill.
+[project.entry-points."pysha.skills"]
+dice = "pysha_skill_template.skill:DiceSkill"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pysha_skill_template"]

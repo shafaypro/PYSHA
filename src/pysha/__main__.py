@@ -32,6 +32,28 @@ def listen_cmd() -> None:
     asyncio.run(_run_chat(speak=True, voice=True))
 
 
+@cli.command("ask")
+@click.argument("question")
+@click.option("--json", "as_json", is_flag=True, help="Print the reply as JSON.")
+def ask_cmd(question: str, as_json: bool) -> None:
+    """Ask a single question and exit — for scripting and shell pipelines."""
+    asyncio.run(_run_ask(question, as_json=as_json))
+
+
+async def _run_ask(question: str, *, as_json: bool) -> None:
+    import json as jsonlib
+
+    settings = load_settings()
+    configure_logging("WARNING")  # keep output clean; logs go to stderr anyway
+    assistant = Assistant(settings)
+    await assistant.start()
+    try:
+        reply = await assistant.handle_text(question)
+    finally:
+        await assistant.stop()
+    click.echo(jsonlib.dumps({"reply": reply}) if as_json else reply)
+
+
 @cli.command("web")
 @click.option("--host", default=None, help="Override host (default from config).")
 @click.option("--port", default=None, type=int, help="Override port (default from config).")

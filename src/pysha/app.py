@@ -59,6 +59,7 @@ class Assistant:
         self.stt: STTEngine | None = None
         self.tts: TTSEngine | None = None
         self.llm: LLMEngine | None = None
+        self.embedder: Any | None = None
         self.skills: dict[str, Skill] = {}
         self.mcp: MCPManager | None = None
         self._reminder_task: asyncio.Task[None] | None = None
@@ -72,7 +73,7 @@ class Assistant:
         self._load_skills()
         # Engines start independently — a missing optional dependency disables
         # that engine instead of taking the whole assistant down.
-        for kind in ("stt", "tts", "llm"):
+        for kind in ("stt", "tts", "llm", "embedder"):
             engine = getattr(self, kind)
             if engine is None:
                 continue
@@ -81,6 +82,7 @@ class Assistant:
             except Exception as exc:
                 logger.warning("engine.start_failed", kind=kind, name=engine.name, error=str(exc))
                 setattr(self, kind, None)
+        self.store.attach_embedder(self.embedder)
         await self._start_mcp()
         self._reminder_task = asyncio.create_task(self._reminder_loop())
         await self.events.emit(Event("assistant.started", {"session_id": self.session_id}))
@@ -102,7 +104,7 @@ class Assistant:
             except Exception:
                 logger.warning("mcp.stop_failed", exc_info=True)
             self.mcp = None
-        for engine in (self.stt, self.tts, self.llm):
+        for engine in (self.stt, self.tts, self.llm, self.embedder):
             if engine is not None:
                 try:
                     await engine.stop()
@@ -117,6 +119,10 @@ class Assistant:
         self.stt = self._load_engine("stt", self.settings.stt_engine, self._stt_kwargs())
         self.tts = self._load_engine("tts", self.settings.tts_engine, self._tts_kwargs())
         self.llm = self._load_engine("llm", self.settings.llm_engine, self._llm_kwargs())
+        if self.settings.embedding_engine:
+            self.embedder = self._load_engine(
+                "embedding", self.settings.embedding_engine, self._embedding_kwargs()
+            )
 
     def _load_engine(self, kind: str, name: str, kwargs: dict[str, Any]) -> Any:
         try:
@@ -147,6 +153,20 @@ class Assistant:
             return {
                 "base_url": self.settings.ollama_base_url,
                 "model": self.settings.ollama_model,
+            }
+        return {}
+
+    def _embedding_kwargs(self) -> dict[str, Any]:
+        name = self.settings.embedding_engine
+        if name == "openai":
+            return {
+                "api_key": self.settings.openai_api_key,
+                "model": self.settings.openai_embedding_model,
+            }
+        if name == "ollama":
+            return {
+                "base_url": self.settings.ollama_base_url,
+                "model": self.settings.ollama_embedding_model,
             }
         return {}
 

@@ -95,6 +95,21 @@ def test_token_auth(tmp_path):
             ws.receive_text()
 
 
+def test_session_export(tmp_path):
+    assistant, client = make_client(tmp_path)
+    with client:
+        sid = assistant.session_id
+        # seed a message via the REST endpoint
+        client.post("/chat", json={"message": "what time is it?"})
+        md = client.get(f"/api/sessions/{sid}/export")
+        assert md.status_code == 200
+        assert md.headers["content-type"].startswith("text/markdown")
+        assert "**You**" in md.text and "what time is it?" in md.text
+        data = client.get(f"/api/sessions/{sid}/export?format=json").json()
+        assert data["id"] == sid and len(data["messages"]) >= 2
+        assert client.get("/api/sessions/bogus/export").status_code == 404
+
+
 def test_rate_limit_http(tmp_path):
     _, client = make_client(tmp_path, web_rate_limit=3)
     with client:

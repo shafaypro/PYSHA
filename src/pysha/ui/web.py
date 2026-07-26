@@ -36,7 +36,14 @@ if TYPE_CHECKING:
 # Imported at module level (guarded) so FastAPI can resolve endpoint
 # annotations like ``WebSocket`` under ``from __future__ import annotations``.
 try:  # pragma: no cover - exercised via build_app
-    from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+    from fastapi import (
+        FastAPI,
+        HTTPException,
+        Query,
+        Request,
+        WebSocket,
+        WebSocketDisconnect,
+    )
     from fastapi.responses import HTMLResponse, PlainTextResponse
     from pydantic import BaseModel
 
@@ -207,6 +214,30 @@ def build_app(assistant: Assistant) -> Any:
             raise HTTPException(status_code=404, detail="unknown session")
         await assistant.switch_session(session_id)
         return {"id": session_id}
+
+    @app.get("/api/sessions/{session_id}/export")
+    async def export_session(
+        session_id: str, export_format: str = Query("markdown", alias="format")
+    ) -> Any:
+        sessions = {s["id"]: s for s in await assistant.store.list_sessions()}
+        if session_id not in sessions:
+            raise HTTPException(status_code=404, detail="unknown session")
+        title = sessions[session_id]["title"]
+        rows = await assistant.store.load_session(session_id, limit=1000)
+        if export_format == "json":
+            return {"id": session_id, "title": title, "messages": rows}
+        name = assistant.settings.assistant_name
+        lines = [f"# {title}", ""]
+        for row in rows:
+            speaker = "You" if row["role"] == "user" else name
+            lines += [f"**{speaker}** · {row['created_at']}", "", row["content"], ""]
+        return PlainTextResponse(
+            "\n".join(lines),
+            media_type="text/markdown",
+            headers={
+                "Content-Disposition": f'attachment; filename="chat-{session_id[:8]}.md"'
+            },
+        )
 
     @app.patch("/api/sessions/{session_id}")
     async def rename_session(session_id: str, req: RenameRequest) -> dict[str, str]:
@@ -596,7 +627,10 @@ _INDEX_HTML = """<!doctype html>
     <div class="kv"><span>Voice</span><b id="tts">—</b></div>
   </div>
   <div class="card">
-    <h2>Chats <button id="new-chat" class="mini-btn" title="New chat">＋</button></h2>
+    <h2>Chats
+      <button id="new-chat" class="mini-btn" title="New chat">＋</button>
+      <button id="export-chat" class="mini-btn" title="Download this chat">⬇</button>
+    </h2>
     <div id="session-list"><span class="pill dim">loading…</span></div>
   </div>
   <div class="card">
@@ -949,8 +983,10 @@ _INDEX_HTML = """<!doctype html>
   loadHistory();
 
   /* ---------- sessions ---------- */
+  let activeSession = null;
   function loadSessions() {
     api('/api/sessions').then(r => r.json()).then((data) => {
+      activeSession = data.active;
       const box = $('session-list'); box.innerHTML = '';
       for (const s of data.sessions || []) {
         const row = document.createElement('div');
@@ -981,6 +1017,9 @@ _INDEX_HTML = """<!doctype html>
     if (busy) return;
     api('/api/sessions', { method: 'POST' })
       .then(() => { loadHistory(); loadSessions(); });
+  };
+  $('export-chat').onclick = () => {
+    if (activeSession) window.open(withToken('/api/sessions/' + activeSession + '/export'));
   };
 
   /* ---------- suggestions ---------- */

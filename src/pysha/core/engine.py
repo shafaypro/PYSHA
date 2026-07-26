@@ -155,6 +155,21 @@ class LLMEngine(Protocol):
 
 
 @runtime_checkable
+class EmbeddingEngine(Protocol):
+    """Text-embedding engine contract (semantic memory)."""
+
+    @property
+    def name(self) -> str: ...
+
+    async def start(self) -> None: ...
+    async def stop(self) -> None: ...
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        """Return one embedding vector per input text."""
+        ...
+
+
+@runtime_checkable
 class ToolCapableLLMEngine(LLMEngine, Protocol):
     """An LLM engine that supports native tool / function calling.
 
