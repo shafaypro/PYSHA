@@ -1,8 +1,8 @@
-"""Ranked text search — a small, dependency-free BM25 implementation.
+"""Ranked text search — BM25, cosine similarity, and rank fusion (no deps).
 
-Used by the memory store to rank facts and past messages by relevance instead
-of raw substring matching, so "what did I say about the project deadline?"
-finds "the Q3 launch deadline is Sept 12" even without exact-phrase overlap.
+Used by the memory store: BM25 ranks facts/messages lexically; when an
+embedding engine is configured, cosine similarity ranks them semantically and
+reciprocal-rank fusion merges the two orderings into a hybrid result.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from collections.abc import Hashable, Sequence
 from typing import TypeVar
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -65,3 +66,37 @@ def rank(
             scored.append((score, i))
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
     return [documents[i][0] for _, i in scored[:limit]]
+
+
+def cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    """Cosine similarity of two vectors (0.0 when either is zero/mismatched)."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if not norm_a or not norm_b:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+H = TypeVar("H", bound=Hashable)
+
+
+def rrf_merge(rankings: Sequence[Sequence[H]], *, limit: int = 5, k: int = 60) -> list[H]:
+    """Reciprocal-rank fusion: merge several ranked lists into one.
+
+    Items appearing high in any list score well; items appearing in several
+    lists score best. ``k`` dampens the impact of exact rank positions.
+    """
+    scores: dict[H, float] = {}
+    first_seen: dict[H, int] = {}
+    order = 0
+    for ranking in rankings:
+        for position, item in enumerate(ranking):
+            scores[item] = scores.get(item, 0.0) + 1.0 / (k + position + 1)
+            if item not in first_seen:
+                first_seen[item] = order
+                order += 1
+    merged = sorted(scores, key=lambda item: (-scores[item], first_seen[item]))
+    return merged[:limit]

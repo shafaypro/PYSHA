@@ -45,8 +45,10 @@ UI, and Docker packaging.
 - **Voice or text** — speak to it, type to it, or call it from HTTP / WebSocket.
 - **Layered memory** — async SQLite long-term store, a 7-item sliding context
   window (a nod to Miller's Law, carried over from v1) with a rolling digest
-  of older turns, BM25-ranked memory search, and `profile:` facts that follow
-  the user into every future conversation.
+  of older turns, and `profile:` facts that follow the user into every future
+  conversation. Memory search is BM25-ranked by default and **semantic** when
+  an embedding engine is configured (`PYSHA_EMBEDDING_ENGINE=openai|ollama`) —
+  hybrid lexical + vector retrieval with rank fusion.
 - **First-class observability** — structured logging (`structlog`) and an
   async event bus streaming every agent step to UIs and telemetry.
 - **Typed, tested, packaged** — Pydantic settings, `pyproject.toml`,
@@ -139,6 +141,7 @@ cp .env.example .env
 ```bash
 pysha chat          # text chat in your terminal
 pysha chat --speak  # also speaks replies aloud
+pysha ask "…"       # one-shot question for scripts (--json for pipelines)
 pysha listen        # voice conversation via microphone
 pysha web           # FastAPI + WebSocket UI at http://127.0.0.1:8000
 pysha serve-mcp     # expose PYSHA's skills as an MCP server (stdio)
