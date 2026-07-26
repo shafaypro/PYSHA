@@ -45,8 +45,8 @@ UI, and Docker packaging.
 - **Voice or text** — speak to it, type to it, or call it from HTTP / WebSocket.
 - **Layered memory** — async SQLite long-term store, a 7-item sliding context
   window (a nod to Miller's Law, carried over from v1) with a rolling digest
-  of older turns, searchable notes, and `profile:` facts that follow the user
-  into every future conversation.
+  of older turns, BM25-ranked memory search, and `profile:` facts that follow
+  the user into every future conversation.
 - **First-class observability** — structured logging (`structlog`) and an
   async event bus streaming every agent step to UIs and telemetry.
 - **Typed, tested, packaged** — Pydantic settings, `pyproject.toml`,
@@ -168,6 +168,7 @@ All settings are environment variables with the `PYSHA_` prefix, or in a
 | `PYSHA_TOOL_TIMEOUT` | `30` | Seconds before a tool call is aborted |
 | `PYSHA_AGENT_STREAM` | `true` | Stream reply tokens live |
 | `PYSHA_WEB_TOKEN` | — | Bearer token protecting the web UI/API |
+| `PYSHA_WEB_RATE_LIMIT` | `0` (off) | Max requests/minute per client |
 | `PYSHA_TTS_VOICE` | `en-US-AriaNeural` | Edge TTS voice |
 | `PYSHA_WOLFRAM_APP_ID` | — | Wolfram Alpha key |
 | `PYSHA_WEB_HOST` / `PYSHA_WEB_PORT` | `127.0.0.1:8000` | Web UI bind |

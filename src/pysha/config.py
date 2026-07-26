@@ -82,6 +82,12 @@ class Settings(BaseSettings):
         description="Optional bearer token. When set, every web request "
         "(pages, API, WebSocket) must carry it — use for non-localhost deployments.",
     )
+    web_rate_limit: int = Field(
+        default=0,
+        description="Max requests per minute per client (HTTP) and messages per "
+        "minute per WebSocket connection. 0 disables limiting (default). "
+        "Recommended alongside PYSHA_WEB_TOKEN for non-localhost deployments.",
+    )
 
     # --- General ---
     log_level: str = "INFO"
