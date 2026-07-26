@@ -53,6 +53,25 @@ except ImportError:  # pragma: no cover
     FastAPI = None  # type: ignore[assignment,misc]
 
 
+class TokenBucket:
+    """Simple token-bucket rate limiter: *rate* tokens per minute, burstable."""
+
+    def __init__(self, rate_per_minute: int) -> None:
+        self._rate = rate_per_minute / 60.0
+        self._capacity = float(rate_per_minute)
+        self._tokens = float(rate_per_minute)
+        self._last = time.monotonic()
+
+    def allow(self) -> bool:
+        now = time.monotonic()
+        self._tokens = min(self._capacity, self._tokens + (now - self._last) * self._rate)
+        self._last = now
+        if self._tokens >= 1.0:
+            self._tokens -= 1.0
+            return True
+        return False
+
+
 def build_app(assistant: Assistant) -> Any:
     """Construct a FastAPI application bound to *assistant*."""
     if FastAPI is None:  # pragma: no cover
@@ -81,10 +100,28 @@ def build_app(assistant: Assistant) -> Any:
             return header[7:]
         return request.query_params.get("token")
 
+    rate_limit = assistant.settings.web_rate_limit
+    buckets: dict[str, TokenBucket] = {}
+
+    def _rate_ok(client_key: str) -> bool:
+        if not rate_limit:
+            return True
+        bucket = buckets.get(client_key)
+        if bucket is None:
+            if len(buckets) > 10_000:  # cap memory under address churn
+                buckets.clear()
+            bucket = buckets[client_key] = TokenBucket(rate_limit)
+        return bucket.allow()
+
     @app.middleware("http")
     async def _auth_middleware(request: Request, call_next: Any) -> Any:
-        if request.url.path != "/healthz" and not _token_ok(_extract_token(request)):
+        if request.url.path == "/healthz":
+            return await call_next(request)
+        if not _token_ok(_extract_token(request)):
             return PlainTextResponse("unauthorized", status_code=401)
+        client = request.client.host if request.client else "unknown"
+        if not _rate_ok(client):
+            return PlainTextResponse("rate limit exceeded", status_code=429)
         return await call_next(request)
 
     # ----------------------------------------------------------------- metrics
@@ -187,6 +224,27 @@ def build_app(assistant: Assistant) -> Any:
     async def chat(req: ChatRequest) -> ChatResponse:
         return ChatResponse(reply=await assistant.handle_text(req.message))
 
+    @app.post("/api/transcribe")
+    async def transcribe(request: Request) -> dict[str, Any]:
+        """Server-side STT bridge: POST raw audio bytes, get a transcript.
+
+        Used by browsers without the SpeechRecognition API (the mic button
+        falls back to MediaRecorder + upload). Audio-format support depends on
+        the configured STT engine — Whisper handles webm/opus natively.
+        """
+        if assistant.stt is None:
+            raise HTTPException(status_code=503, detail="no STT engine configured")
+        audio = await request.body()
+        if not audio:
+            raise HTTPException(status_code=400, detail="empty audio body")
+        try:
+            transcript = await assistant.stt.transcribe(
+                audio, language=assistant.settings.stt_language
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"transcription failed: {exc}") from exc
+        return {"text": transcript.text, "confidence": transcript.confidence}
+
     @app.websocket("/ws")
     async def ws(socket: WebSocket) -> None:
         if not _token_ok(socket.query_params.get("token")):
@@ -210,6 +268,7 @@ def build_app(assistant: Assistant) -> Any:
             assistant.events.on(name, forward)
 
         current: asyncio.Task | None = None
+        ws_bucket = TokenBucket(rate_limit) if rate_limit else None
 
         async def process(text: str) -> None:
             await send({"type": "status", "state": "thinking"})
@@ -239,6 +298,9 @@ def build_app(assistant: Assistant) -> Any:
                     continue
                 text = str(payload.get("text", "")).strip()
                 if not text:
+                    continue
+                if ws_bucket is not None and not ws_bucket.allow():
+                    await send({"type": "error", "message": "Rate limit exceeded — slow down."})
                     continue
                 if current is not None and not current.done():
                     continue  # one turn at a time per connection
@@ -820,12 +882,12 @@ _INDEX_HTML = """<!doctype html>
     speechSynthesis.speak(new SpeechSynthesisUtterance(text.replace(/[*`_#]/g, '')));
   }
 
-  /* ---------- voice input (browser speech recognition) ---------- */
+  /* ---------- voice input ---------- */
+  // Prefer the browser SpeechRecognition API; fall back to recording audio
+  // and posting it to the server-side STT bridge (/api/transcribe).
   const mic = $('mic');
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) {
-    mic.hidden = true;
-  } else {
+  if (SR) {
     const rec = new SR();
     rec.lang = navigator.language || 'en-US';
     rec.interimResults = true;
@@ -843,6 +905,35 @@ _INDEX_HTML = """<!doctype html>
       listening = true; mic.classList.add('rec');
       try { rec.start(); } catch { listening = false; mic.classList.remove('rec'); }
     };
+  } else if (navigator.mediaDevices && window.MediaRecorder) {
+    let recorder = null;
+    mic.onclick = async () => {
+      if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+      catch { showToast('🎙 Microphone unavailable.'); return; }
+      const chunks = [];
+      recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      recorder.onstop = async () => {
+        mic.classList.remove('rec');
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        try {
+          const r = await api('/api/transcribe', { method: 'POST', body: blob });
+          if (!r.ok) throw new Error(await r.text());
+          const data = await r.json();
+          if (data.text) { input.value = data.text; submit(); }
+          else showToast('🎙 Nothing recognized — try again.');
+        } catch (err) {
+          showToast('🎙 Transcription failed: ' + err.message);
+        }
+      };
+      recorder.start();
+      mic.classList.add('rec');
+    };
+  } else {
+    mic.hidden = true;
   }
 
   /* ---------- chat history ---------- */

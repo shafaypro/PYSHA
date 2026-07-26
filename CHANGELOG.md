@@ -3,6 +3,22 @@
 All notable changes to PYSHA are documented here. Versioning follows
 [semver](https://semver.org); dates are UTC.
 
+## 2.4.0 — 2026-07-26
+
+### Added
+- **Ranked memory search** — fact and message search now uses BM25 relevance
+  ranking (pure Python, no dependencies) instead of substring matching, so
+  multi-word queries find related memories without exact overlap.
+- **Web rate limiting** — `PYSHA_WEB_RATE_LIMIT` (requests/minute) applies a
+  token-bucket limit per client on HTTP and per connection on the WebSocket;
+  `/healthz` stays exempt for liveness probes.
+- **Server-side STT bridge** — `POST /api/transcribe` transcribes uploaded
+  audio with the configured STT engine; the web UI's mic button falls back to
+  MediaRecorder + upload in browsers without the SpeechRecognition API.
+- **Committed end-to-end browser test** — `tests/test_e2e_browser.py` boots a
+  real server and drives Chromium through a chat round-trip (auto-skipped
+  when Playwright isn't installed).
+
 ## 2.3.0 — 2026-07-24
 
 ### Added

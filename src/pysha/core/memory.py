@@ -16,6 +16,7 @@ import aiosqlite
 import structlog
 
 from pysha.core.engine import LLMMessage
+from pysha.core.search import rank
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -218,38 +219,38 @@ class MemoryStore:
         return {row[0]: row[1] for row in await cursor.fetchall()}
 
     async def search_facts(self, query: str, limit: int = 5) -> dict[str, str]:
-        """Keyword search across fact keys and values."""
+        """Relevance-ranked (BM25) search across fact keys and values."""
         assert self._db is not None
-        like = f"%{query}%"
         cursor = await self._db.execute(
-            "SELECT key, value FROM facts "
-            "WHERE (key LIKE ? OR value LIKE ?) AND value != '' "
-            "ORDER BY updated_at DESC LIMIT ?",
-            (like, like, limit),
+            "SELECT key, value FROM facts WHERE value != '' ORDER BY updated_at DESC LIMIT 1000"
         )
-        return {row[0]: row[1] for row in await cursor.fetchall()}
+        rows = await cursor.fetchall()
+        docs: list[tuple[tuple[str, str], str]] = [
+            ((r[0], r[1]), f"{r[0]} {r[1]}") for r in rows
+        ]
+        return dict(rank(query, docs, limit=limit))
 
     async def search_messages(
         self, query: str, limit: int = 5, session_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """Keyword search across stored conversation messages (newest first)."""
+        """Relevance-ranked (BM25) search across stored messages (recency-biased)."""
         assert self._db is not None
-        like = f"%{query}%"
-        sql = (
-            "SELECT session_id, role, content, created_at FROM conversations "
-            "WHERE content LIKE ?"
-        )
-        params: list[Any] = [like]
+        sql = "SELECT session_id, role, content, created_at FROM conversations"
+        params: list[Any] = []
         if session_id:
-            sql += " AND session_id = ?"
+            sql += " WHERE session_id = ?"
             params.append(session_id)
-        sql += " ORDER BY id DESC LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY id DESC LIMIT 500"
         cursor = await self._db.execute(sql, params)
-        return [
-            {"session_id": r[0], "role": r[1], "content": r[2], "created_at": r[3]}
-            for r in await cursor.fetchall()
+        rows = await cursor.fetchall()
+        docs: list[tuple[dict[str, Any], str]] = [
+            (
+                {"session_id": r[0], "role": r[1], "content": r[2], "created_at": r[3]},
+                r[2],
+            )
+            for r in rows
         ]
+        return rank(query, docs, limit=limit)
 
     # ------------------------------------------------------------------ sessions
 

@@ -95,6 +95,50 @@ def test_token_auth(tmp_path):
             ws.receive_text()
 
 
+def test_rate_limit_http(tmp_path):
+    _, client = make_client(tmp_path, web_rate_limit=3)
+    with client:
+        codes = [client.get("/api/status").status_code for _ in range(5)]
+        assert codes[:3] == [200, 200, 200]
+        assert 429 in codes[3:]
+        # /healthz is exempt (liveness probes must never be throttled)
+        assert client.get("/healthz").status_code == 200
+
+
+@dataclass
+class FakeSTT:
+    name: str = "fake-stt"
+    received: bytes = b""
+
+    async def start(self) -> None: ...
+    async def stop(self) -> None: ...
+
+    async def transcribe(self, audio_bytes, *, language="en"):
+        from pysha.core.engine import Transcript
+
+        self.received = audio_bytes
+        return Transcript(text="hello from audio", language=language)
+
+    async def stream(self, *, language="en"):
+        from pysha.core.engine import Transcript
+
+        yield Transcript(text="hello", language=language)
+
+
+def test_transcribe_bridge(tmp_path):
+    assistant, client = make_client(tmp_path)
+    with client:
+        # no STT engine configured
+        assert client.post("/api/transcribe", content=b"xx").status_code == 503
+        stt = FakeSTT()
+        assistant.stt = stt
+        assert client.post("/api/transcribe", content=b"").status_code == 400
+        ok = client.post("/api/transcribe", content=b"fake-audio-bytes")
+        assert ok.status_code == 200
+        assert ok.json()["text"] == "hello from audio"
+        assert stt.received == b"fake-audio-bytes"
+
+
 def test_websocket_agent_flow(tmp_path):
     assistant, client = make_client(tmp_path)
     with client:
